@@ -16,18 +16,19 @@ local qnew = queue.new
 local qpush = queue.push
 local qpop = queue.pop
 
+---@class silly.store.redis.session
+---@field sock silly.net.tcp.conn
+---@field readco thread|false
+---@field waitq silly.adt.queue
+
 ---@class silly.store.redis
 ---@field addr string
 ---@field auth string
 ---@field db integer
----@field sock silly.net.tcp.conn|false
----@field readco thread|false
----@field waitq userdata
----@field new fun(config:{addr:string, auth:string, db:integer}):silly.store.redis
----@field select fun(self:silly.store.redis,)
----@field [string] fun(self, ...):boolean, string|table|nil
----@field close fun(self:silly.store.redis)
----@field closed boolean
+---@field package session silly.store.redis.session|false
+---@field package connecting silly.net.tcp.conn|false
+---@field package closed boolean
+---@field [string] fun(self:silly.store.redis, ...):boolean, string|number|table|nil
 local redis = {}
 local redis_mt = { __index = redis }
 local header = "+-:*$"
@@ -43,6 +44,9 @@ response_header[header:byte(3)] = function (sock, res)        --':'
 end
 response_header[header:byte(5)] = function (sock, res)        --'$'
 	local nr = tonumber(res)
+	if not nr then
+		return false, "invalid bulk length", nil
+	end
 	if nr < 0 then
 		return true, true, nil
 	end
@@ -60,11 +64,17 @@ local function read_response(sock)
 	---@cast data string
 	local head = data:byte(1)
 	local func = response_header[head]
+	if not func then
+		return false, "unsupported response header", nil
+	end
 	return func(sock, sub(data, 2, -3))
 end
 
 response_header[header:byte(4)] = function (sock, res)        --'*'
 	local nr = tonumber(res)
+	if not nr then
+		return false, "invalid array length", nil
+	end
 	if nr < 0 then
 		return true, true, nil
 	end
@@ -150,27 +160,18 @@ end
 ---@field auth string?
 ---@field db integer?
 
----@param config table
+---@param config silly.store.redis.connect.opts
 ---@return silly.store.redis
 function redis.new(config)
 	local obj = {
-		sock = false,
+		session = false,
+		connecting = false,
 		addr = config.addr,
 		auth = config.auth or "",
 		db = config.db or 0,
-		readco = false,
-		waitq = qnew(),
 		closed = false,
 	}
 	return setmetatable(obj, redis_mt)
-end
-
-function redis:close()
-	if self.sock then
-		self.sock:close()
-		self.sock = false
-	end
-	self.closed = true
 end
 
 function redis:select()
@@ -182,50 +183,63 @@ local connect_lock = mutex.new()
 local function connect_to_redis(redis)
 	local ok
 	local l<close> = connect_lock:lock(redis)
-	local sock = redis.sock
-	if sock then
-		return sock, nil
-	end
 	if redis.closed then
 		return nil, ECLOSED
+	end
+	local session = redis.session
+	if session then
+		return session, nil
 	end
 	local sock, err = tcp.connect(redis.addr)
 	if not sock then
 		return nil, err
 	end
+	if redis.closed then
+		sock:close()
+		return nil, ECLOSED
+	end
+	redis.connecting = sock
+	ok = true
 	local auth = redis.auth
 	local db = redis.db
 	if auth ~= "" then
 		ok, err = handshake(sock, "AUTH", auth)
-		if not ok then
-			sock:close()
-			return nil, err
-		end
 	end
-	if db ~= 0 then
+	if ok and db ~= 0 then
 		ok, err = handshake(sock, "SELECT", db)
-		if not ok then
-			sock:close()
-			return nil, err
-		end
 	end
-	return sock, nil
+	redis.connecting = false
+	if not ok then
+		sock:close()
+		return nil, err
+	end
+	if redis.closed then
+		sock:close()
+		return nil, ECLOSED
+	end
+	session = {
+		sock = sock,
+		readco = false,
+		waitq = qnew(),
+	}
+	redis.session = session
+	return session, nil
 end
 
 ---@param redis silly.store.redis
----@param err string
-local function close_socket(redis, err)
-	err = err or "unknown error"
-	local sock = redis.sock
-	if sock then
-		sock:close()
-		redis.sock = false
+---@param session silly.store.redis.session
+---@param err string?
+local function close_socket(redis, session, err)
+	-- Only close_socket detaches redis.session, so a mismatch means this
+	-- session is already closed and its waitq drained. Leave session.readco
+	-- intact so a handed-off reader resumes and fails cleanly on sock:read().
+	if redis.session ~= session then
+		return
 	end
-	-- close_socket must be called by redis.readco
-	-- so just directly set readco to nil
-	assert(redis.readco == task.running())
-	redis.readco = false
-	local waitq = redis.waitq
+	err = err or "unknown error"
+	redis.session = false
+	session.sock:close()
+	local waitq = session.waitq
 	while true do
 		local wco = qpop(waitq)
 		if not wco then
@@ -235,31 +249,45 @@ local function close_socket(redis, err)
 	end
 end
 
----@param redis silly.store.redis
-local function wait_for_read(redis)
+function redis:close()
+	self.closed = true
+	local connecting = self.connecting
+	if connecting then
+		self.connecting = false
+		connecting:close()
+	end
+	local session = self.session
+	if session then
+		close_socket(self, session, ECLOSED)
+	end
+end
+
+---@param session silly.store.redis.session
+local function wait_for_read(session)
 	local co = task.running()
-	if redis.readco then -- already exist readco, enqueue for wait
-		qpush(redis.waitq, co)
+	if session.readco then -- already exist readco, enqueue for wait
+		qpush(session.waitq, co)
 		local err = task.wait()
 		if err then
 			-- The socket is not closed here.
 			-- because the waker handles errors and closes socket.
 			return false, err
 		end
-		assert(redis.readco == co)
+		assert(session.readco == co)
 	else
-		redis.readco = co
+		session.readco = co
 	end
 	return true, nil
 end
 
-local function wakeup_next_reader(redis)
-	local co = qpop(redis.waitq)
+---@param session silly.store.redis.session
+local function wakeup_next_reader(session)
+	local co = qpop(session.waitq)
 	if co then
-		redis.readco = co
+		session.readco = co
 		task.wakeup(co)
 	else
-		redis.readco = false
+		session.readco = false
 	end
 end
 
@@ -267,13 +295,12 @@ setmetatable(redis, {__index = function(self, k)
 	local cmd = upper(k)
 	local f = function (self, p1, ...)
 		local ok, err
-		local sock = self.sock
-		if not sock then
-			sock, err = connect_to_redis(self)
-			if not sock then
+		local session = self.session
+		if not session then
+			session, err = connect_to_redis(self)
+			if not session then
 				return false, err
 			end
-			self.sock = sock
 		end
 		local str
 		if type(p1) == "table" then
@@ -281,21 +308,22 @@ setmetatable(redis, {__index = function(self, k)
 		else
 			str = compose(cmd, {p1, ...})
 		end
+		local sock = session.sock
 		ok, err = sock:write(str)
 		if not ok then
-			close_socket(self, err)
+			close_socket(self, session, err)
 			return false, err
 		end
-		ok, err =wait_for_read(self)
+		ok, err = wait_for_read(session)
 		if not ok then
 			return false, err
 		end
 		local ok, success, res = read_response(sock)
 		if not ok then
-			close_socket(self, success)
+			close_socket(self, session, success)
 			return false, success
 		end
-		wakeup_next_reader(self)
+		wakeup_next_reader(session)
 		return success, res
 	end
 	self[k] = f
@@ -308,27 +336,34 @@ function redis:call(cmd, p1, ...)
 end
 
 ---@param req table[]
----@return table[]?, string?
+---@return table?, string?
 function redis:pipeline(req)
-	local ok, err, res
-	local sock = self.sock
-	if not sock then
-		sock, err = connect_to_redis(self)
-		if not sock then
+	if self.closed then
+		return nil, ECLOSED
+	end
+	local cmd_len = #req
+	if cmd_len == 0 then
+		return {}, nil
+	end
+	local ok, err
+	local session = self.session
+	if not session then
+		session, err = connect_to_redis(self)
+		if not session then
 			return nil, err
 		end
-		self.sock = sock
 	end
 	local out = {}
-	local cmd_len = #req
 	for i = 1, cmd_len do
 		composetable(req[i], out)
 	end
-	ok, err = self.sock:write(out)
+	local sock = session.sock
+	ok, err = sock:write(out)
 	if not ok then
+		close_socket(self, session, err)
 		return nil, err
 	end
-	ok, err = wait_for_read(self)
+	ok, err = wait_for_read(session)
 	if not ok then
 		return nil, err
 	end
@@ -337,17 +372,15 @@ function redis:pipeline(req)
 	for i = 1, cmd_len do
 		local ok, success, res = read_response(sock)
 		if not ok then
-			close_socket(self, success)
+			close_socket(self, session, success)
 			return nil, success
 		end
 		results[j] = success
 		results[j + 1] = res
 		j = j + 2
 	end
-	wakeup_next_reader(self)
+	wakeup_next_reader(session)
 	return results, nil
 end
 
 return redis
-
-
