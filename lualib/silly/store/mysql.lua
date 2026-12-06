@@ -1,5 +1,6 @@
 -- protocol detail: https://mariadb.com/kb/en/clientserver-protocol/
 
+local silly = require "silly"
 local task = require "silly.task"
 local time = require "silly.time"
 local hash = require "silly.crypto.hash"
@@ -16,7 +17,9 @@ local strunpack = string.unpack
 local strpack = string.pack
 local setmetatable = setmetatable
 local tremove = table.remove
+local tconcat = table.concat
 local timenow = time.monotonic
+local pcall = silly.pcall
 
 local tcp_connect = tcp.connect
 local tcp_close = tcp.close
@@ -33,18 +36,19 @@ local P
 
 local cmt
 local pmt
+local smt
 
 --- @class stmt
 --- @field prepare_id number
 --- @field warning_count number
 --- @field param_count number
 --- @field field_count number
---- @field params row[]
---- @field fields row[]
+--- @field params column_def[]
+--- @field fields column_def[]
 
 --- @class conn
 --- @field pool pool
---- @field fd number				#socket fd
+--- @field fd silly.net.tcp.conn?		#socket fd
 --- @field auth_plugin_name string		#auth plugin name
 --- @field connection_id number			#connection id
 --- @field packet_no number			#packet number
@@ -55,37 +59,51 @@ local pmt
 --- @field server_capabilities number		#server capabilities
 --- @field server_collation number		#server collation
 --- @field server_status number			#server status
---- @field stmt_cache stmt[]			#statement cache
+--- @field stmt_cache table<string, stmt>	#statement cache
 --- @field is_broken boolean			#connection is broken
 --- @field is_autocommit boolean		#connection is autocommit
 
 --- @class pool
 --- @field addr string
+--- @field connect_opts silly.net.tcp.connect.opts?
 --- @field database string
 --- @field user string
 --- @field password string
 --- @field charset string
---- @field max_packet_size number
+--- @field max_packet_size integer
 --- @field max_open_conns number
 --- @field max_idle_conns number
---- @field max_idle_time number
---- @field max_lifetime number
+--- @field max_idle_time number #milliseconds
+--- @field max_lifetime number #milliseconds
 --- @field conns_idle conn[]
+--- @field connecting table<conn, boolean> #sessions waiting for MySQL authentication
 --- @field open_count number
 --- @field waiting_for_conn thread[]
 --- @field is_closed boolean
+--- @field timer integer?
+
+--- @class tx #Use the transaction from one coroutine at a time.
+--- @field package conn conn?
+--- @field connection_id number			#server connection id
+--- @field server_version string		#server version
+--- @field close fun(self: tx)
+--- @field ping fun(self: tx): ok_packet?, err_packet?
+--- @field query fun(self: tx, sql: string, ...): ok_packet|row[]|nil, err_packet?
+--- @field commit fun(self: tx): ok_packet?, err_packet?
+--- @field rollback fun(self: tx): ok_packet?, err_packet?
 
 --- @class open_opts
 --- @field addr string  #host:port
+--- @field connect_timeout integer? #TCP connection timeout in milliseconds
 --- @field user string
 --- @field password string
 --- @field max_open_conns number? #default 0
 --- @field max_idle_conns number? #default 0
---- @field max_idle_time number? #default 0
---- @field max_lifetime number? #default 0
+--- @field max_idle_time number? #seconds, default 0
+--- @field max_lifetime number? #seconds, default 0
 --- @field database string? #default ""
 --- @field charset string? #default _default
---- @field max_packet_size number? #default 1024 * 1024
+--- @field max_packet_size integer? #maximum incoming logical packet in bytes, default 1024 * 1024
 --- @field compact_arrays boolean? #default false
 
 --- @class eof_packet {
@@ -97,13 +115,8 @@ local pmt
 --- @class err_packet {
 ---	@field type string
 ---	@field errno number?		#int<2>
----     #progress reporting
---- 	@field stage number?		#int<1>
---- 	@field progress number?		#int<1>
---- 	@field progress_info string?	#string<lenenc>
---- 	#else
---- 	@field sql_stage string?	#string<lenenc>
---- 	@field message string?		#string<EOF>
+---	@field sqlstate string?
+---	@field message string
 --- }
 
 --- @class local_infile_packet {
@@ -121,13 +134,11 @@ local pmt
 --- }
 
 --- @class column_def {
----	@field name string
----	@field type number
----	@field is_signed boolean
+---     @field [integer] string|integer #name, field type, field flags
 --- }
 
 --- @class row {
----	@field [string] string
+---	@field [string] string|number
 --- }
 
 -- constants
@@ -220,44 +231,48 @@ local CHARSET_MAP = {
 	gb18030   = 248
 }
 
-local pkt_fmt_cache = setmetatable({}, {
-	__index = function(t, k)
-		local v = "<I3Bc" .. k
-		t[k] = v
-		return v
-	end
-})
-
-local prepare_pkt_cache = setmetatable({}, {
-	__index = function(t, sql)
-		local cmd = COM_STMT_PREPARE .. sql
-		local pkt = strpack(pkt_fmt_cache[#cmd], #cmd, 0, cmd)
-		t[sql] = pkt
-		return pkt
-	end
-})
-
-
+local MAX_PAYLOAD<const> = 0xffffff
 local ping_packet = strpack("<I3Bc1", 1, 0, COM_PING)
 local quit_packet = strpack("<I3Bc1", 1, 0, COM_QUIT)
 local begin_packet = strpack("<I3Bc6", 6, 0, COM_BEGIN)
 local commit_packet = strpack("<I3Bc7", 7, 0, COM_COMMIT)
 local rollback_packet = strpack("<I3Bc9", 9, 0, COM_ROLLBACK)
 
---- @overload fun(data:string, pos:number): number|nil, number
+--- @overload fun(data:string, pos:number?): number?, number?, string?
 local parse_lenenc = c.parse_lenenc
---- @overload fun(packet:string): ok_packet
+--- @overload fun(packet:string): ok_packet?, string?
 local parse_ok_packet = c.parse_ok_packet
---- @overload fun(packet:string): eof_packet
+--- @overload fun(packet:string): eof_packet?, string?
 local parse_eof_packet = c.parse_eof_packet
---- @overload fun(packet:string): err_packet
+--- @overload fun(packet:string): err_packet?, string?
 local parse_err_packet = c.parse_err_packet
---- @overload fun(packet:string): column_def
+--- @overload fun(packet:string): column_def?, string?
 local parse_column_def = c.parse_column_def
---- @overload fun(data:string, cols:table<string|number, table>): table<string|number, any>
+--- @overload fun(data:string, cols:column_def[]): row?, string?
 local parse_row_data_binary = c.parse_row_data_binary
 --- @overload fun(prepare_id: number, param_count: number, cursor_type: number, params...): string
 local compose_stmt_execute = c.compose_stmt_execute
+
+local function protocol_error(conn, message)
+	conn.is_broken = true
+	return {type = "ERR", message = message}
+end
+
+local function parse_err(conn, data)
+	local pkt, err = parse_err_packet(data)
+	return pkt or protocol_error(conn, err)
+end
+
+local function parse_ok(conn, data)
+	if strbyte(data) == ERR then
+		return nil, parse_err(conn, data)
+	end
+	local pkt, err = parse_ok_packet(data)
+	if not pkt then
+		return nil, protocol_error(conn, err)
+	end
+	return pkt, nil
+end
 
 local function compute_token(password, scramble)
 	if password == "" then
@@ -302,39 +317,84 @@ end
 
 --- @param conn conn
 --- @param req string
---- @return string
+--- @return string|string[]
 local function compose_packet(conn, req)
-	local packet_no = conn.packet_no + 1
-	conn.packet_no = packet_no
+	local packet_no = (conn.packet_no + 1) % 256
 	local size = #req
-	return strpack(pkt_fmt_cache[size], size, packet_no, req)
+	if size < MAX_PAYLOAD then
+		conn.packet_no = packet_no
+		return strpack("<I3B", size, packet_no) .. req
+	end
+	local chunks = {}
+	local pos = 1
+	while size - pos + 1 >= MAX_PAYLOAD do
+		chunks[#chunks + 1] = strpack("<I3B", MAX_PAYLOAD, packet_no)
+		chunks[#chunks + 1] = sub(req, pos, pos + MAX_PAYLOAD - 1)
+		pos = pos + MAX_PAYLOAD
+		packet_no = (packet_no + 1) % 256
+	end
+	chunks[#chunks + 1] = strpack("<I3B", size - pos + 1, packet_no)
+	chunks[#chunks + 1] = sub(req, pos)
+	conn.packet_no = packet_no
+	return chunks
 end
 
 --- @param conn conn
 --- @return string?, string? error
 local function read_packet(conn)
 	local fd = conn.fd
-	local data, err = tcp_read(fd, 4)
-	if not data then
-		conn.is_broken = true
-		return nil, "Failed to receive packet header: " .. err
+	local remaining = conn.pool.max_packet_size
+	local chunks
+	while true do
+		local data, err = tcp_read(fd, 4)
+		if not data then
+			conn.is_broken = true
+			return nil, "Failed to receive packet header: " .. err
+		end
+		local len, packet_no = strunpack("<I3B", data)
+		if packet_no ~= (conn.packet_no + 1) % 256 then
+			conn.is_broken = true
+			return nil, "Invalid packet sequence"
+		end
+		conn.packet_no = packet_no
+		if len > remaining then
+			conn.is_broken = true
+			return nil, "Packet exceeds max_packet_size"
+		end
+		remaining = remaining - len
+		if len > 0 then
+			data, err = tcp_read(fd, len)
+			if not data then
+				conn.is_broken = true
+				return nil, "Failed to read packet content: " .. err
+			end
+			if not chunks then
+				if len < MAX_PAYLOAD then
+					return data, nil
+				end
+				chunks = {}
+			end
+			chunks[#chunks + 1] = data
+		elseif not chunks then
+			conn.is_broken = true
+			return nil, "Empty packet"
+		end
+		if len < MAX_PAYLOAD then
+			return tconcat(chunks), nil
+		end
 	end
-	conn.packet_no = strbyte(data, 4)
-	local len, _ = strunpack("<I3", data, 1)
-	if len == 0 then
-		return nil, "Empty packet"
-	end
-	data, err = tcp_read(fd, len)
-	if not data then
-		conn.is_broken = true
-		return nil, "Failed to read packet content: " .. err
-	end
-	return data, nil
 end
 
-
-
 local zero_23 = strrep("\0", 23)
+
+local function finish_login(conn, data)
+	local pkt, err = parse_ok(conn, data)
+	if not pkt then
+		return false, err
+	end
+	conn.is_broken = false
+	return true, nil
+end
 
 --- @param conn conn
 --- @return boolean, err_packet|nil
@@ -347,7 +407,7 @@ local function _mysql_login(conn)
 		}
 	end
 	if strbyte(packet) == ERR then
-		return false, parse_err_packet(packet)
+		return false, parse_err(conn, packet)
 	end
 	local protocol_ver = strbyte(packet)
 	if protocol_ver ~= 10 then
@@ -370,14 +430,10 @@ local function _mysql_login(conn)
 		pos = strunpack("<zI4c8I1I2I1I2I2I1", packet, 2)
 	pos = pos + 10 --skip filler
 	server_cap = server_cap | server_cap2 << 16
-	if server_cap & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA ~= 0 then
-		-- The auth_plugin_data_len from the handshake is the length of auth data to be sent
-		-- For caching_sha2_password, it's 20 bytes total (8 bytes part1 + 12 bytes part2)
-		-- But the packet structure has: 8 bytes part1 + auth_plugin_data_len bytes of part2 + 1 byte NUL
-		-- So part2 is auth_plugin_data_len - 8 bytes, but we should read only 12 bytes for the scramble
-		local len = 12  -- For caching_sha2_password, we always want exactly 12 bytes for part2
-		auth_plugin_data_part2 = sub(packet, pos, pos + len - 1)
-		pos = pos + len + 1  -- +1 to skip the trailing NUL that separates part2 from auth_plugin_name
+	if server_cap & CLIENT_SECURE_CONNECTION ~= 0 then
+		local len = math.max(13, auth_plugin_data_len - 8)
+		auth_plugin_data_part2 = sub(packet, pos, pos + len - 2)
+		pos = pos + len
 	end
 	if server_cap & CLIENT_PLUGIN_AUTH ~= 0 then
 		auth_plugin_name = strunpack("<z", packet, pos)
@@ -489,6 +545,7 @@ local function _mysql_login(conn)
 		local switch_plugin_name, pos = strunpack("<z", data, 2)
 		-- Auth data includes trailing NUL which needs to be removed for correct scramble length
 		local switch_auth_data = sub(data, pos, #data - 1)
+		scramble = switch_auth_data
 
 		-- Server wants us to switch auth method
 		-- Compute new token with the new method and scramble
@@ -532,17 +589,10 @@ local function _mysql_login(conn)
 				}
 			end
 
-			-- Check for error packet (e.g., invalid user)
+			-- The server may finish authentication without a key exchange.
 			local pkey_first_byte = strbyte(data)
-			if pkey_first_byte == ERR then
-				return false, parse_err_packet(data)
-			end
-
-			-- For debugging: check if this is an OK packet (authentication might have succeeded)
-			if pkey_first_byte == OK then
-				-- Authentication succeeded without needing public key
-				-- This might happen if password is empty or for other reasons
-				return true, nil
+			if pkey_first_byte == ERR or pkey_first_byte == OK then
+				return finish_login(conn, data)
 			end
 
 			-- Public key should start with "-----BEGIN PUBLIC KEY-----" or might be length-prefixed
@@ -619,7 +669,6 @@ local function _mysql_login(conn)
 					message = err
 				}
 			end
-			first_byte = strbyte(data)
 		elseif second_byte == CACHE_SHA2_FULL_AUTH_REQUEST then
 			-- Server requests full authentication
 			-- For non-TLS connections, we must use RSA encryption
@@ -663,7 +712,6 @@ local function _mysql_login(conn)
 			end
 			-- Encrypt password: XOR(password + NULL, scramble) then RSA encrypt
 			local pass_null = pool.password .. "\0"
-			local scramble = auth_plugin_data_part1 .. auth_plugin_data_part2
 			local scrambled_pass = ""
 			for i = 1, #pass_null do
 				scrambled_pass = scrambled_pass .. strchar(strbyte(pass_null, i) ~ strbyte(scramble, (i - 1) % #scramble + 1))
@@ -694,7 +742,6 @@ local function _mysql_login(conn)
 					message = err
 				}
 			end
-			first_byte = strbyte(data)
 		elseif second_byte == CACHE_SHA2_REQUEST_PUBLIC_KEY then
 			-- Request server's public key
 			ok, err = tcp_write(conn.fd, compose_packet(conn, "\x02"))
@@ -756,30 +803,19 @@ local function _mysql_login(conn)
 					message = err
 				}
 			end
-			first_byte = strbyte(data)
 		end
 	end
 
-	if first_byte == ERR then
-		return false, parse_err_packet(data)
-	end
-	if first_byte == OK then
-		conn.is_broken = false
-		return true, nil
-	end
-	return false, {
-		type = "ERR",
-		message = "packet type: " .. first_byte
-	}
+	return finish_login(conn, data)
 end
 
 --- @param conn conn
 --- @param array column_def[]
+--- @param count integer
 --- @return boolean, err_packet? error
-local function recv_col_def_packet(conn, array)
-	local i = #array + 1
-	while true do
-		local data , err = read_packet(conn)
+local function recv_col_def_packet(conn, array, count)
+	for i = 1, count + 1 do
+		local data, err = read_packet(conn)
 		if not data then
 			return false, {
 				type = "ERR",
@@ -787,27 +823,33 @@ local function recv_col_def_packet(conn, array)
 			}
 		end
 		local first = strbyte(data)
-		if first == EOF then
-			break
+		if first == ERR then
+			return false, parse_err(conn, data)
 		end
-		array[i] = parse_column_def(data)
-		i = i + 1
+		if i == count + 1 then
+			local eof, perr = parse_eof_packet(data)
+			if not eof then
+				return false, protocol_error(conn, "Invalid column definition EOF: " .. perr)
+			end
+			return true, nil
+		end
+		local col, perr = parse_column_def(data)
+		if not col then
+			return false, protocol_error(conn, perr)
+		end
+		array[i] = col
 	end
-	return true, nil
 end
 
 --- @param conn conn
 --- @param sql string
---- @return stmt|? stmt, err_packet? error
+--- @return stmt? stmt, err_packet? error
 local function prepare(conn, sql)
-	local ok, data ,err
-	ok, err = tcp_write(conn.fd, prepare_pkt_cache[sql])
+	local ok, data, err
+	conn.packet_no = -1
+	ok, err = tcp_write(conn.fd, compose_packet(conn, COM_STMT_PREPARE .. sql))
 	if not ok then
-		conn.is_broken = true
-		return nil, {
-			type = "ERR",
-			message = "failed to write prepare packet: " .. err,
-		}
+		return nil, protocol_error(conn, "failed to write prepare packet: " .. err)
 	end
 	data, err = read_packet(conn)
 	if not data then
@@ -817,20 +859,26 @@ local function prepare(conn, sql)
 		}
 	end
 	local typ = strbyte(data, 1)
+	if typ == ERR then
+		return nil, parse_err(conn, data)
+	end
 	if typ ~= OK then
-		return nil, parse_err_packet(data)
+		return nil, protocol_error(conn, "unexpected prepare packet type: " .. typ)
+	end
+	if #data < 12 then
+		return nil, protocol_error(conn, "truncated prepare ok packet")
 	end
 	local prepare_id, field_count, param_count, warning_count = strunpack("<I4I2I2xI2", data, 2)
 	local fields = {}
 	local params = {}
 	if param_count > 0 then
-		ok, err = recv_col_def_packet(conn, params)
+		ok, err = recv_col_def_packet(conn, params, param_count)
 		if not ok then
 			return nil, err
 		end
 	end
 	if field_count > 0 then
-		ok, err = recv_col_def_packet(conn, fields)
+		ok, err = recv_col_def_packet(conn, fields, field_count)
 		if not ok then
 			return nil, err
 		end
@@ -848,36 +896,43 @@ end
 
 -----------------------------connection--------------------------
 
---- @param self conn
---- @return ok_packet? result, err_packet? error
-local function conn_ping(self)
-	local ok, err = tcp_write(self.fd, ping_packet)
-	if not ok then
-		self.is_broken = true
-		return nil, {
-			type = "ERR",
-			message = "failed to write ping packet: " .. err
-		}
+-- PING and transaction commands expect a single OK or ERR response.
+local function command(packet, ends_transaction)
+	return function(conn)
+		if ends_transaction and conn.is_autocommit then
+			return nil, {type = "ERR", message = "not in transaction"}
+		end
+		conn.packet_no = 0
+		local ok, err = tcp_write(conn.fd, packet)
+		if not ok then
+			return nil, protocol_error(conn, "failed to write packet: " .. err)
+		end
+		local data, err = read_packet(conn)
+		if not data then
+			return nil, {type = "ERR", message = err}
+		end
+		local result, err = parse_ok(conn, data)
+		if result and ends_transaction then
+			conn.is_autocommit = true
+		end
+		return result, err
 	end
-	local data, err = read_packet(self)
-	if not data then
-		return nil, {
-			type = "ERR",
-			message = "failed to read ping packet: " .. err
-		}
-	end
-	return parse_ok_packet(data), nil
 end
+
+local conn_ping = command(ping_packet)
+local conn_begin = command(begin_packet)
+local conn_commit = command(commit_packet, true)
+local conn_rollback = command(rollback_packet, true)
 
 --- @param conn conn
 --- @param sql string
 --- @vararg any
 --- @return ok_packet|row[]|nil result, err_packet? error
 local function conn_query(conn, sql, ...)
-	local err
 	local cache = conn.stmt_cache
 	local stmt = cache[sql]
 	if not stmt then
+		local err
 		stmt, err = prepare(conn, sql)
 		if not stmt then
 			return nil, err
@@ -887,42 +942,11 @@ local function conn_query(conn, sql, ...)
 	conn.packet_no = -1
 	local stmt_packet = compose_stmt_execute(stmt.prepare_id, stmt.param_count, CURSOR_TYPE_NO_CURSOR, ...)
 	local querypacket = compose_packet(conn, stmt_packet)
-	local ok, err = tcp_write(conn.fd, querypacket)
+	local ok, werr = tcp_write(conn.fd, querypacket)
 	if not ok then
-		conn.is_broken = true
-		return nil, {
-			type = "ERR",
-			message = "failed to write execute packet: " .. err,
-		}
+		return nil, protocol_error(conn, "failed to write execute packet: " .. werr)
 	end
-	-- read execute result
-	local data, errstr = read_packet(conn)
-	if not data then
-		return nil, {
-			type = "ERR",
-			message = errstr,
-		}
-	end
-	local first = strbyte(data)
-	if first == ERR then
-		return nil, parse_err_packet(data)
-	end
-	if first == OK then
-		return parse_ok_packet(data), nil
-	end
-	-- result set
-	-- metadata
-	local field_count, _ = parse_lenenc(data, 1)
-	local cols = {}
-	if field_count > 0 then
-		local ok, err = recv_col_def_packet(conn, cols)
-		if not ok then
-			return nil, err
-		end
-	end
-
-	local i = 0
-	local rows = {}
+	local rows, result
 	while true do
 		local data, errstr = read_packet(conn)
 		if not data then
@@ -932,126 +956,148 @@ local function conn_query(conn, sql, ...)
 			}
 		end
 		local first = strbyte(data)
-		if first == EOF then
-			local eof = parse_eof_packet(data)
-			if eof.status_flags & SERVER_MORE_RESULTS_EXISTS == 0 then -- no more result set
-				break
-			end
-		else
-			i = i + 1
-			rows[i] = parse_row_data_binary(data, cols)
-		end
-	end
-	return rows, nil
-end
-
-local function conn_close_transaction(packet)
-	--- @param conn conn
-	--- @return ok_packet? result, err_packet? error
-	return function(conn)
-		if conn.is_autocommit then
-			return nil, {
-				type = "ERR",
-				message = "not in transaction",
-			}
-		end
-		conn.is_autocommit = true
-		local ok, err = tcp_write(conn.fd, packet)
-		if not ok then
-			conn.is_broken = true
-			return nil, {
-				type = "ERR",
-				message = "failed to write packet: " .. err,
-			}
-		end
-		local data, errstr = read_packet(conn)
-		if not data then
-			return nil, {
-				type = "ERR",
-				message = errstr,
-			}
-		end
-		local first = strbyte(data)
 		if first == ERR then
-			return nil, parse_err_packet(data)
+			return nil, parse_err(conn, data)
 		end
-		return parse_ok_packet(data), nil
+		local status
+		if first == OK then
+			local perr
+			result, perr = parse_ok_packet(data)
+			if not result then
+				return nil, protocol_error(conn, perr)
+			end
+			status = result.server_status
+		else
+			local field_count, pos, perr = parse_lenenc(data, 1)
+			if not field_count or field_count < 1 or field_count > 0xffff or pos ~= #data + 1 then
+				return nil, protocol_error(conn, perr or "invalid field count")
+			end
+			local cols = {}
+			local ok, cerr = recv_col_def_packet(conn, cols, field_count)
+			if not ok then
+				return nil, cerr
+			end
+			rows = rows or {}
+			while true do
+				data, errstr = read_packet(conn)
+				if not data then
+					return nil, {type = "ERR", message = errstr}
+				end
+				first = strbyte(data)
+				if first == ERR then
+					return nil, parse_err(conn, data)
+				end
+				if first == EOF and #data < 9 then
+					local eof, eerr = parse_eof_packet(data)
+					if not eof then
+						return nil, protocol_error(conn, eerr)
+					end
+					status = eof.status_flags
+					break
+				end
+				local row, rerr = parse_row_data_binary(data, cols)
+				if not row then
+					return nil, protocol_error(conn, rerr)
+				end
+				rows[#rows + 1] = row
+			end
+		end
+		if status & SERVER_MORE_RESULTS_EXISTS == 0 then
+			return rows or result, nil
+		end
 	end
 end
 
-local conn_commit = conn_close_transaction(commit_packet)
-local conn_rollback = conn_close_transaction(rollback_packet)
+local function wake_waiter(pool)
+	if not pool.is_closed then
+		local co = tremove(pool.waiting_for_conn, 1)
+		if co then
+			task.wakeup(co)
+		end
+	end
+end
+
+local function conn_destroy(conn)
+	local fd = conn.fd
+	if not fd then
+		return
+	end
+	local pool = conn.pool
+	conn.fd = nil
+	pool.open_count = pool.open_count - 1
+	if not conn.is_broken and fd:isalive() then
+		tcp_write(fd, quit_packet)
+	end
+	tcp_close(fd)
+	wake_waiter(pool)
+end
 
 --- @param conn conn
-local function conn_close(conn)
+local function conn_close(conn, err)
+	if not conn.fd then
+		return
+	end
+	-- coroutine.close cannot wait for a ROLLBACK response.
+	if err ~= nil or (not conn.is_autocommit and not coroutine.isyieldable()) then
+		conn.is_broken = true
+	end
 	local pool = conn.pool
-	if not conn.is_autocommit then
-		conn_rollback(conn)
+	if not conn.is_autocommit and not conn.is_broken then
+		if not conn_rollback(conn) then
+			conn.is_broken = true
+		end
 	end
 	if not pool.is_closed and not conn.is_broken then
-		-- try waktup waiting conn
-		local waiting_for_conn = pool.waiting_for_conn
-		if #waiting_for_conn > 0 then
-			local co = tremove(waiting_for_conn)
-			if co then
-				task.wakeup(co, conn)
-			end
-			return
-		end
-		-- trye return to pool
 		local conns_idle = pool.conns_idle
-		if #conns_idle < pool.max_idle_conns then
-			conn.returned_at = timenow() // 1000
+		if #pool.waiting_for_conn > 0 or #conns_idle < pool.max_idle_conns then
+			conn.returned_at = timenow()
 			conns_idle[#conns_idle + 1] = conn
+			wake_waiter(pool)
 			return
 		end
 	end
-	pool.open_count = pool.open_count - 1
-	local fd = conn.fd
-	conn.fd = nil
-	tcp_write(fd, quit_packet)
-	tcp_close(fd)
+	conn_destroy(conn)
+end
+
+local function expired(pool, conn, now)
+	return pool.max_lifetime > 0 and now - conn.created_at >= pool.max_lifetime or
+		pool.max_idle_time > 0 and now - conn.returned_at >= pool.max_idle_time
 end
 
 --- @param pool pool
 --- @return conn? conn, err_packet? error
 local function conn_new(pool)
-	local lifetime_since
-	local now = timenow() // 1000
-	local conns_idle = pool.conns_idle
-	local max_lifetime = pool.max_lifetime
-	if max_lifetime > 0 then
-		lifetime_since = now - max_lifetime
-	end
-	while #conns_idle > 0 do
-		local conn = tremove(conns_idle)
-		if not conn then
+	local now
+	while true do
+		if pool.is_closed then
+			return nil, {type = "ERR", message = "pool is closed"}
+		end
+		now = timenow()
+		local conns_idle = pool.conns_idle
+		while #conns_idle > 0 do
+			local conn = tremove(conns_idle)
+			if conn.fd and not conn.is_broken and conn.fd:isalive() and not expired(pool, conn, now) then
+				return conn
+			end
+			conn_destroy(conn)
+		end
+		if pool.max_open_conns <= 0 or pool.open_count < pool.max_open_conns then
 			break
 		end
-		if not lifetime_since or conn.returned_at > lifetime_since then
-			return conn
-		end
-		--- old conn will be closed
-		tcp_close(conn.fd)
-		conn.fd = nil
-	end
-	local max_open_conns = pool.max_open_conns
-	if max_open_conns > 0 and pool.open_count >= max_open_conns then
 		local co = task.running()
 		local waiting_for_conn = pool.waiting_for_conn
 		waiting_for_conn[#waiting_for_conn + 1] = co
-		local conn = task.wait()
-		if conn then
-			return conn
-		end
+		task.wait()
 	end
 	pool.open_count = pool.open_count + 1
-	local fd , err = tcp_connect(pool.addr)
+	local fd, err = tcp_connect(pool.addr, pool.connect_opts)
 	if not fd then
 		pool.open_count = pool.open_count - 1
+		wake_waiter(pool)
 		return nil, {
 			type = "ERR",
-			message = "connect to " .. pool.addr .. " failed: " .. err
+			message = pool.is_closed and "pool is closed" or
+				"connect to " .. pool.addr .. " failed: " .. err
 		}
 	end
 	local conn = setmetatable({
@@ -1070,10 +1116,22 @@ local function conn_new(pool)
 		connection_id = 0,
 		auth_plugin_name = "",
 		is_autocommit = true,
-	}, cmt)
-	local ok, err = _mysql_login(conn)
-	if not ok then
-		conn_close(conn)
+	}, smt)
+	if pool.is_closed then
+		conn_destroy(conn)
+		return nil, {type = "ERR", message = "pool is closed"}
+	end
+	pool.connecting[conn] = true
+	local called, ok, err = pcall(_mysql_login, conn)
+	pool.connecting[conn] = nil
+	if not called or not ok or pool.is_closed then
+		conn_destroy(conn)
+		if pool.is_closed then
+			return nil, {type = "ERR", message = "pool is closed"}
+		end
+		if not called then
+			return nil, {type = "ERR", message = ok}
+		end
 		return nil, err
 	end
 	return conn, nil
@@ -1082,27 +1140,17 @@ end
 --------------------------connection pool--------------------------
 --- @param pool pool
 local function pool_clear(pool)
+	pool.timer = nil
 	if pool.is_closed then
 		return
 	end
-	local now = timenow() // 1000
-	local idle_since, created_since
-	local max_idle_time = pool.max_idle_time
-	local max_lifetime = pool.max_lifetime
-	if max_idle_time > 0 then
-		idle_since = now - max_idle_time
-	end
-	if max_lifetime > 0 then
-		created_since = now - max_lifetime
-	end
+	local now = timenow()
 	local conns_idle = pool.conns_idle
 	local wi = 1
 	for i = 1, #conns_idle do
 		local conn = conns_idle[i]
-		if idle_since and conn.returned_at < idle_since or
-			created_since and conn.created_at < created_since then
-			tcp_close(conn.fd)
-			conn.fd = nil
+		if expired(pool, conn, now) then
+			conn_destroy(conn)
 		else
 			conns_idle[wi] = conn
 			wi = wi + 1
@@ -1111,21 +1159,28 @@ local function pool_clear(pool)
 	for i = wi, #conns_idle do -- clear old conn
 		conns_idle[i] = nil
 	end
-	time.after(1000, pool_clear, pool)
+	pool.timer = time.after(1000, pool_clear, pool)
 end
 
 --- @param self pool
 local function pool_close(self)
+	if self.is_closed then
+		return
+	end
 	self.is_closed = true
+	if self.timer then
+		time.cancel(self.timer)
+		self.timer = nil
+	end
+	for conn in pairs(self.connecting) do
+		self.connecting[conn] = nil
+		conn_destroy(conn)
+	end
 	local conns_idle = self.conns_idle
 	for i = 1, #conns_idle do
 		local conn = conns_idle[i]
-		local fd = conn.fd
-		if fd then
-			conn.fd = nil
-			tcp_close(fd)
-		end
 		conns_idle[i] = nil
+		conn_destroy(conn)
 	end
 	local waiting_for_conn = self.waiting_for_conn
 	for i = 1, #waiting_for_conn do
@@ -1140,6 +1195,7 @@ end
 local function pool_open(opts)
 	local pool = setmetatable({
 		addr = opts.addr or "127.0.0.1:3306",
+		connect_opts = opts.connect_timeout and {timeout = opts.connect_timeout},
 		database = opts.database or "",
 		user = opts.user or "",
 		password = opts.password or "",
@@ -1147,15 +1203,17 @@ local function pool_open(opts)
 		max_packet_size = opts.max_packet_size or (1024 * 1024), -- default 1 MB
 		max_open_conns = opts.max_open_conns or 0,
 		max_idle_conns = opts.max_idle_conns or 0,
-		max_idle_time = opts.max_idle_time or 0,
-		max_lifetime = opts.max_lifetime or 0,
+		max_idle_time = (opts.max_idle_time or 0) * 1000,
+		max_lifetime = (opts.max_lifetime or 0) * 1000,
 		open_count = 0,
 		conns_idle = {},
+		connecting = {},
 		waiting_for_conn = {},
 		is_closed = false,
+		timer = nil,
 	}, pmt)
 	if pool.max_idle_time > 0 or pool.max_lifetime > 0 then
-		time.after(1000, pool_clear, pool)
+		pool.timer = time.after(1000, pool_clear, pool)
 	end
 	return pool
 end
@@ -1173,14 +1231,8 @@ end
 --- @param self pool
 --- @param sql string
 --- @vararg any
---- @return ok_packet|row[]? result, err_packet? error
+--- @return ok_packet|row[]|nil result, err_packet? error
 local function pool_query(self, sql, ...)
-	if self.is_closed then
-		return nil, {
-			type = "ERR",
-			message = "pool is closed",
-		}
-	end
 	local conn<close>, err = conn_new(self)
 	if not conn then
 		return nil, err
@@ -1189,60 +1241,70 @@ local function pool_query(self, sql, ...)
 end
 
 --- @param self pool
---- @return conn? conn, err_packet? error
+--- @return tx? conn, err_packet? error
 local function pool_begin(self)
 	local conn, err = conn_new(self)
 	if not conn then
 		return nil, err
 	end
-	local ok, err = tcp_write(conn.fd, begin_packet)
+	local ok, err = conn_begin(conn)
 	if not ok then
-		conn.is_broken = true
 		conn_close(conn)
-		return nil, {
-			type = "ERR",
-			message = "failed to write begin packet: " .. err,
-		}
-	end
-	local data, errstr = read_packet(conn)
-	if not data then
-		conn_close(conn)
-		return nil, {
-			type = "ERR",
-			message = errstr,
-		}
-	end
-	local first = strbyte(data)
-	if first == ERR then
-		conn_close(conn)
-		return nil, parse_err_packet(data)
+		return nil, err
 	end
 	conn.is_autocommit = false
-	return conn, nil
+	return setmetatable({
+		conn = conn,
+		connection_id = conn.connection_id,
+		server_version = conn.server_version,
+	}, cmt), nil
 end
 
 ----------export
 
---- @class conn
+local function tx_close(self, err)
+	local conn = self.conn
+	if conn then
+		self.conn = nil
+		conn_close(conn, err)
+	end
+end
+
+local function tx_method(fn)
+	return function(self, ...)
+		local conn = self.conn
+		if not conn or not conn.fd then
+			return nil, {type = "ERR", message = "connection is closed"}
+		end
+		if conn.is_broken then
+			return nil, {type = "ERR", message = "connection is broken"}
+		end
+		return fn(conn, ...)
+	end
+end
+
+--- @class tx
 C = {
-	close = conn_close,
-	ping = conn_ping,
-	query = conn_query,
-	commit = conn_commit,
-	rollback = conn_rollback,
+	close = tx_close,
+	ping = tx_method(conn_ping),
+	query = tx_method(conn_query),
+	commit = tx_method(conn_commit),
+	rollback = tx_method(conn_rollback),
 }
 
 cmt = {
 	__index = C,
+	__close = tx_close,
+}
+
+smt = {
 	__close = conn_close,
 	__gc = function(conn)
-		local fd = conn.fd
-		if fd then
-			logger.error("[silly.store.mysql] connection leaked", fd)
-			conn.fd = nil
-			local ok = tcp_close(fd)
+		if conn.fd then
+			logger.error("[silly.store.mysql] connection leaked", conn.fd)
+			conn_destroy(conn)
 		end
-	end
+	end,
 }
 
 

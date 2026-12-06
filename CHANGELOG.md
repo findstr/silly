@@ -11,6 +11,7 @@
 - `client.close()` to gracefully shut down pooled connections.
 
 ### Changed
+- MySQL applies `connect_timeout` to TCP setup and enforces `max_packet_size` on incoming logical packets (1 MiB by default).
 - Remove `silly.tls.ctx.free()` and let Lua garbage collection release TLS contexts.
 - TLS writes read fragment arrays directly, bypassing `__len` and `__index`.
 - C extensions use `silly_push_error(L, code)`; `silly_error_table()` is removed.
@@ -32,6 +33,7 @@
 - TLS: fix stalled reads, write failures during renegotiation, buffered data loss after errors, and connection setup leaks.
 - TLS: prevent crashes after certificate reload and preserve the active configuration when reload fails.
 - Redis: honor close during connection setup and release pending requests on write or malformed reply failures.
+- MySQL: fix parameter encoding, packet and result set decoding, authentication and connection pool cleanup.
 - HTTP/2: fix flow control, graceful shutdown and protocol handling.
 - Buffer: reject read lengths and buffered sizes above `2^31-1` bytes.
 - gRPC: preserve status and message from trailers-only responses.

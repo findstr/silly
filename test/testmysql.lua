@@ -4,10 +4,40 @@ local mysqlc = require "silly.store.mysql.c"
 local testaux = require "test.testaux"
 local silly = require "silly"
 local time = require "silly.time"
+local task = require "silly.task"
+local channel = require "silly.sync.channel"
+local pcall = silly.pcall
+
+local function forkresult(fn)
+	local started, done = channel.new(), channel.new()
+	task.fork(function()
+		started:push(true)
+		done:push(table.pack(pcall(fn)))
+	end)
+	testaux.await(started, "MySQL request started")
+	return done
+end
+
+local function awaitresult(done, label)
+	local result = testaux.await(done, label)
+	assert(result[1], result[2])
+	return table.unpack(result, 2, result.n)
+end
+
+local function assert_error(fn, reason, label)
+	local ok, err = pcall(fn)
+	testaux.asserteq(ok, false, label)
+	testaux.assertcontains(err, reason, label .. ": reason")
+end
+
+local function assert_parse_error(res, err, reason, label)
+	testaux.asserteq(res, nil, label)
+	testaux.assertcontains(err, reason, label .. ": reason")
+end
 
 --------mysql.c test
 -- Test 1: Length-encoded integer boundary values
-do
+testaux.case("Test 1: Length-encoded integer boundary values", function()
 	local test_cases = {
 		{input = 0, expected = "\0"},
 		{input = 250, expected = "\xFA"},
@@ -20,10 +50,10 @@ do
 		local val, pos = mysqlc.parse_lenenc(tc.expected, 1)
 		testaux.asserteq(val, tc.input, "Test 1."..i..": parse_lenenc for "..tc.input)
 	end
-end
+end)
 
 -- Test 2: Parse OK packet with basic fields
-do
+testaux.case("Test 2: Parse OK packet with basic fields", function()
 	local data_without_message = string.char(
 		0x00,           -- OK header
 		0x03,           -- affected_rows (3)
@@ -47,10 +77,10 @@ do
 	testaux.asserteq(t.server_status, 0x0102, "Test 2.8: OK packet server_status")
 	testaux.asserteq(t.warning_count, 0x0304, "Test 2.9: OK packet warning_count")
 	testaux.asserteq(t.message, 'hello', "Test 2.10: OK packet message")
-end
+end)
 
 -- Test 3: Parse EOF packet with status flags
-do
+testaux.case("Test 3: Parse EOF packet with status flags", function()
 	local data = string.char(
 		0xFE,           -- EOF header
 		0x02, 0x01,     -- warning_count (0x0102) little endian
@@ -59,10 +89,10 @@ do
 	local t = mysqlc.parse_eof_packet(data)
 	testaux.asserteq(t.warning_count, 0x0102, "Test 3.1: EOF packet warning_count")
 	testaux.asserteq(t.status_flags, 0x0304, "Test 3.2: EOF packet status_flags")
-end
+end)
 
 -- Test 4: Parse standard error packet with SQLSTATE
-do
+testaux.case("Test 4: Parse standard error packet with SQLSTATE", function()
 	local data = string.char(
 		0xFF,           -- ERR header
 		0x27, 0x10,    -- error code (0x1027=4135) little endian
@@ -74,10 +104,10 @@ do
 	testaux.asserteq(t.errno, 0x1027, "Test 4.1: ERR packet error code")
 	testaux.asserteq(t.sqlstate, "HY000", "Test 4.2: ERR packet SQLSTATE")
 	testaux.asserteq(t.message, "duplicate", "Test 4.3: ERR packet message")
-end
+end)
 
 -- Test 5: Column definition parsing (lparse_column_def)
-do
+testaux.case("Test 5: Column definition parsing (lparse_column_def)", function()
 	local test_cases = {
 		-- column definition
 		{
@@ -88,11 +118,12 @@ do
 				0x03, 0x61,0x78,0x78,         	-- table alias "txx" (len=3)
 				0x03, 0x63,0x6F,0x6C,         	-- column alias "col" (len=3)
 				0x03, 0x63,0x78,0x78,         	-- column "cxx" (len=3)
-				0x0c,                         	-- filler
+				0x0c,                         	-- fixed field length
 				0x01, 0x00,                   	-- charset (0x0001)
 				0xFF,0xFF,0xFF,0xFF,           	-- max_column_size (0xFFFFFFFF)
 				0x01,                         	-- field_type (MYSQL_TYPE_TINY)
-				0x20, 0x00                    	-- flags (UNSIGNED)
+				0x20, 0x00,                    	-- flags (UNSIGNED)
+				0, 0, 0                         -- decimals and filler
 			),
 			expected = {name = "col", type = 0x01, flags = 0x0020}
 		},
@@ -107,11 +138,12 @@ do
 				string.char(0xFC,0xFF,0x00)..string.rep("a",255) .. -- column alias "a" (len=255)
 				string.char(0xFC,0xFF,0x00)..string.rep("b",255) .. -- column name "b" (len=255)
 			string.char(
-				0x0c, -- filler
+				0x0c, -- fixed field length
 				0x01, 0x00, -- charset (0x0001)
 				0xFF, 0xFF, 0xFF, 0xFF, -- max_column_size (0xFFFFFFFF)
 				0x0f, -- field_type (MYSQL_TYPE_VARCHAR)
-				0x20, 0x00 -- flags (UNSIGNED)
+				0x20, 0x00, -- flags (UNSIGNED)
+				0, 0, 0 -- decimals and filler
 			),
 			expected = {name = string.rep("a",255), type = 0x0F, flags = 0x20}
 		}
@@ -123,10 +155,10 @@ do
 		testaux.asserteq(col[2], tc.expected.type, "Test 5."..i..": field type")
 		testaux.asserteq(col[3], tc.expected.flags, "Test 5."..i..": field flags")
 	end
-end
+end)
 
 -- Test 6: Binary row data parsing (lparse_row_data_binary)
-do
+testaux.case("Test 6: Binary row data parsing (lparse_row_data_binary)", function()
 	local cols = {
 		{ "null",  1,   0x00 }, -- signed TINYINT (0x01=1)
 		{ "col1",  1,   0x00 }, -- signed TINYINT
@@ -187,9 +219,9 @@ do
 		-- col10: BIGINT unsigned (0)
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		-- col11: INT24 signed (-8388608)
-		0x00, 0x00, 0x80,
+		0x00, 0x00, 0x80, 0xFF,
 		-- col12: INT24 unsigned (0)
-		0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00,
 		-- col13: DATE (0000-00-00)
 		0x00,
 		-- col14: TIME (00:00:00)
@@ -282,9 +314,9 @@ do
 		-- col10: BIGINT unsigned (18446744073709551615)
 		0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 		-- col11: INT24 signed (8388607)
-		0xFF, 0xFF, 0x7F,
+		0xFF, 0xFF, 0x7F, 0x00,
 		-- col12: INT24 unsigned (16777215)
-		0xFF, 0xFF, 0xFF,
+		0xFF, 0xFF, 0xFF, 0x00,
 		-- col13: DATE (9999-12-31)
 		0x04, 0x0F, 0x27, 12, 31,
 		-- col14: TIME (838:59:59.009999)
@@ -371,30 +403,26 @@ do
 	testaux.asserteq(result, expect_max, "Test 6.2: Binary row data parsing (max)")
 
 	-- test invalid cols
-	local invalid_cols = {{type = 0xFF, flags = 0}}  -- unknown type
-	testaux.assert_error(function()
-		mysqlc.parse_row_data_binary("\x00", invalid_cols)
-	end, "Test 6.3: invalid cols")
+	local invalid_cols = {{"invalid", 0x14, 0}}
+	local res, err = mysqlc.parse_row_data_binary("\x00\x00", invalid_cols)
+	assert_parse_error(res, err, "invalid field type", "Test 6.3: invalid cols")
 
 	-- test short data
-	local short_data = string.char(0x00,0x01)  -- need at least 4 bytes INT
-	testaux.assert_error(function()
-		mysqlc.parse_row_data_binary(short_data, {{type = 0x03}})
-	end, "Test 6.4: short data")
+	local short_data = "\x00\x00\x01\x02\x03" -- INT needs four value bytes
+	res, err = mysqlc.parse_row_data_binary(short_data, {{"value", 0x03, 0}})
+	assert_parse_error(res, err, "read_uint32le pos out of range", "Test 6.4: short data")
 
 	-- test null bitmap overflow
-	local null_bitmap = string.char(0xFF)..string.rep("\x00", 8)
-	testaux.assert_error(function()
-		mysqlc.parse_row_data_binary(null_bitmap, {
-			{type=0x01}, {type=0x01}, {type=0x01}, {type=0x01},
-			{type=0x01}, {type=0x01}, {type=0x01}, {type=0x01},
-			{type=0x01}  -- 第9个字段需要2字节NULL位图
-		})
-	end, "Test 6.5: null bitmap overflow")
-end
+	local columns = {}
+	for i = 1, 7 do
+		columns[i] = {"null" .. i, 0x06, 0}
+	end
+	res, err = mysqlc.parse_row_data_binary("\x00\xfc", columns)
+	assert_parse_error(res, err, "NULL bitmap", "Test 6.5: truncated NULL bitmap")
+end)
 
 -- Test 7: Prepared statement encoding (lcompose_stmt_execute)
-do
+testaux.case("Test 7: Prepared statement encoding (lcompose_stmt_execute)", function()
 	local params = {0xFFFFFFFFFF, nil, 3.14, "hello", true}
 	local expected = string.char(
 		0x17,                   -- COM_STMT_EXECUTE
@@ -417,12 +445,12 @@ do
 	)
 	local stmt = mysqlc.compose_stmt_execute(1, 5, 0, table.unpack(params, 1, 5))
 	testaux.asserteq(stmt, expected, "Test 7: compose_stmt_execute")
-end
+end)
 
 -------- silly.store.mysql test
 
 -- Test 8: create `test` database
-do
+testaux.case("Test 8: create `test` database", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -433,10 +461,10 @@ do
 	local res, err = pool:query("CREATE DATABASE IF NOT EXISTS test")
 	testaux.assertneq(res, nil, "Test 8.2: create `test` database")
 	pool:close()
-end
+end)
 
 -- Test 9: Basic connection tests
-do
+testaux.case("Test 9: Basic connection tests", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -469,25 +497,25 @@ do
 	wg:wait()
 	testaux.asserteq(#queries, 5, "Test 9.3: Should complete all concurrent queries")
 	pool:close()
-end
+end)
 
 
 -- Test 10: invalid authentication
-do
+testaux.case("Test 10: invalid authentication", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "invalid_user",
 		password = "wrong_pass",
 	}
 	local res, err = pool:ping()
+	pool:close()
 	assert(err)
 	testaux.asserteq(res, nil, "Test 10: Should handle invalid credentials")
 	testaux.asserteq(err.message:find("Access denied") ~= nil, true, "Test 10: Should handle invalid credentials")
-	pool:close()
-end
+end)
 
 -- Test 11: Connection timeout
-do
+testaux.case("Test 11: Connection timeout", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:0001", -- Invalid address
 		connect_timeout = 1,
@@ -496,14 +524,14 @@ do
 	}
 	local res, err = pool:ping()
 	assert(err)
-	local msg = err.message:lower()
-	local f = msg:find("connection refused") or msg:find("connection timed out")
+	local errno = require "silly.errno"
+	local f = err.message:find(errno.CONNREFUSED, 1, true) or err.message:find(errno.TIMEDOUT, 1, true)
 	testaux.asserteq(f ~= nil, true, "Test 11: Should handle connection timeout:" .. err.message)
 	pool:close()
-end
+end)
 
 -- Test 12: Connection pool lifecycle tests
-do
+testaux.case("Test 12: Connection pool lifecycle tests", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -527,10 +555,10 @@ do
 	local res, err = pool:query("SELECT 1")
 	testaux.asserteq(not err, true, "Test 12.3: Should automatically renew expired connections")
 	pool:close()
-end
+end)
 
 -- Test 13: Concurrency stress test
-do
+testaux.case("Test 13: Concurrency stress test", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -554,10 +582,10 @@ do
 	testaux.asserteq(#queries, concurrent, "Test 13: Should complete all concurrent requests")
 	testaux.asserteq(duration >= 0.4 * 1000, true, "Test 13: Should throttle connections (max_open_conns=3 for 5 requests)")
 	pool:close()
-end
+end)
 
 -- Test 14: Prepared statement tests
-do
+testaux.case("Test 14: Prepared statement tests", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -592,30 +620,12 @@ do
 	-- Explicitly clean up connection
 	pool:query("DROP TEMPORARY TABLE test_users")
 	pool:close()
-end
+end)
 
--- Test 15: Connection leak detection
-do
-	local pool = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		max_open_conns = 2
-	}
-
-	-- Create heavy queries to exhaust connection pool
-	pool:query("SELECT SLEEP(1)")
-	pool:query("SELECT SLEEP(1)")
-
-	local start = time.now()
-	local third_query = pool:query("SELECT 1") -- Should be queued
-	local stop = time.now()
-	testaux.assertneq(stop - start, 500, "Test 15: Should queue requests when pool is full")
-	pool:close()
-end
+-- Test 15 uses the protocol peer below.
 
 -- Test 16: test mysql query table field
-do
+testaux.case("Test 16: test mysql query table field", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -639,11 +649,11 @@ do
 	testaux.assertneq(res, nil, "Test 16: Should return data")
 	testaux.asserteq(#res, 2, "Test 16: Should return 1 row")
 	pool:close()
-end
+end)
 
 
 -- Test 17: Insert and retrieve large field values (1024 bytes)
-do
+testaux.case("Test 17: Insert and retrieve large field values (1024 bytes)", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -671,11 +681,11 @@ do
 	testaux.asserteq(#res[1].data, 1024, "Test 17.4: Should maintain data length")
 
 	pool:close()
-end
+end)
 
 
 -- Test 18: Handle very large field values (65536 bytes)
-do
+testaux.case("Test 18: Handle very large field values (65536 bytes)", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -697,10 +707,10 @@ do
 	assert(res)
 	testaux.asserteq(res.affected_rows, 1, "Test 18.2: Should affect 1 row")
 	pool:close()
-end
+end)
 
 -- Test 19: Verify OK packet message contains changed rows info
-do
+testaux.case("Test 19: Verify OK packet message contains changed rows info", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -724,16 +734,17 @@ do
 		res, err = pool:query(stm)
 		testaux.assertneq(res, nil, "Test 19: Should get connection")
 		assert(res)
-		if res.message then
-			print(res.message)
+		if i == 4 then
+			testaux.assertcontains(res.message, "Rows matched: 1", "Test 19.1: UPDATE info is decoded")
+			testaux.assertcontains(res.message, "Changed: 1", "Test 19.2: Changed-row count is preserved")
 		end
 	end
 	pool:close()
-end
+end)
 
 
 -- Test 20: Handle null string values
-do
+testaux.case("Test 20: Handle null string values", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -761,10 +772,10 @@ do
 	assert(res)
 	testaux.asserteq(res[1].data, nil, "Test 20.4: Should maintain null value")
 	pool:close()
-end
+end)
 
 -- Test 21: test mysql last_insert_id
-do
+testaux.case("Test 21: test mysql last_insert_id", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -783,11 +794,11 @@ do
 	testaux.asserteq(res.last_insert_id, 1, "Test 21: Should return last insert id")
 
 	pool:close()
-end
+end)
 
 
 -- Test 22: test mysql transaction
-do
+testaux.case("Test 22: test mysql transaction", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -864,10 +875,10 @@ do
 	testaux.asserteq(err, nil, "Test 22.17: Should not return error")
 
 	pool:close()
-end
+end)
 
 -- Test 23: test mysql query with date
-do
+testaux.case("Test 23: test mysql query with date", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -895,10 +906,10 @@ do
 	testaux.asserteq(err, nil, "Test 23: Should not return error")
 
 	pool:close()
-end
+end)
 
 -- Test 24: test caching_sha2_password authentication (MySQL 8.0+)
-do
+testaux.case("Test 24: test caching_sha2_password authentication (MySQL 8.0+)", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -962,10 +973,10 @@ do
 		-- MySQL 5.7 or earlier - skip caching_sha2_password tests
 		pool:close()
 	end
-end
+end)
 
 -- Test 25: test utf8mb4 charset support
-do
+testaux.case("Test 25: test utf8mb4 charset support", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -992,10 +1003,10 @@ do
 
 	pool:query("DROP TABLE IF EXISTS emoji_test")
 	pool:close()
-end
+end)
 
 -- Test 26: test prepared statement cache validation
-do
+testaux.case("Test 26: test prepared statement cache validation", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1021,10 +1032,10 @@ do
 	testaux.asserteq(res[1].cnt, 5, "Test 26.4: Should have 5 rows")
 
 	pool:close()
-end
+end)
 
 -- Test 27: test multi-statement query support
-do
+testaux.case("Test 27: test multi-statement query support", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1042,10 +1053,10 @@ do
 	end
 
 	pool:close()
-end
+end)
 
 -- Test 28: test connection pool with max_open_conns = 0 (unlimited)
-do
+testaux.case("Test 28: test connection pool with max_open_conns = 0 (unlimited)", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1070,10 +1081,10 @@ do
 
 	testaux.asserteq(success_count, 10, "Test 28: Should handle unlimited connections")
 	pool:close()
-end
+end)
 
 -- Test 29: test connection object methods directly
-do
+testaux.case("Test 29: test connection object methods directly", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1103,10 +1114,10 @@ do
 	testaux.asserteq(err, nil, "Test 29.5: Should commit transaction")
 
 	pool:close()
-end
+end)
 
 -- Test 30: test PING command detailed response
-do
+testaux.case("Test 30: test PING command detailed response", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1124,10 +1135,10 @@ do
 	testaux.assertneq(res.server_status, nil, "Test 30.4: Should have server_status")
 
 	pool:close()
-end
+end)
 
 -- Test 31: test special data types (JSON, DECIMAL, BIT)
-do
+testaux.case("Test 31: test special data types (JSON, DECIMAL, BIT)", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1181,10 +1192,10 @@ do
 	testaux.assertneq(res[1].flags, nil, "Test 31.9: Should have BIT data")
 
 	pool:close()
-end
+end)
 
 -- Test 32: test warning count validation
-do
+testaux.case("Test 32: test warning count validation", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1207,10 +1218,10 @@ do
 	end
 
 	pool:close()
-end
+end)
 
 -- Test 33: test BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB)
-do
+testaux.case("Test 33: test BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB)", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1243,10 +1254,10 @@ do
 	testaux.asserteq(#res[1].data, 16384, "Test 33.6: Should maintain BLOB size")
 
 	pool:close()
-end
+end)
 
 -- Test 34: test ENUM and SET types
-do
+testaux.case("Test 34: test ENUM and SET types", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1279,10 +1290,10 @@ do
 	testaux.assertneq(res[1].permissions, nil, "Test 34.6: Should have SET data")
 
 	pool:close()
-end
+end)
 
 -- Test 35: test TIMESTAMP with microsecond precision
-do
+testaux.case("Test 35: test TIMESTAMP with microsecond precision", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1304,10 +1315,10 @@ do
 	testaux.assertneq(res[1].created_at:find("%."), nil, "Test 35.3: Should have microsecond precision")
 
 	pool:close()
-end
+end)
 
 -- Test 36: test connection pool cleanup on error
-do
+testaux.case("Test 36: test connection pool cleanup on error", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1327,10 +1338,10 @@ do
 	testaux.assertneq(res, nil, "Test 36.3: Should work after previous error")
 
 	pool:close()
-end
+end)
 
 -- Test 37: test very long SQL query
-do
+testaux.case("Test 37: test very long SQL query", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1350,10 +1361,10 @@ do
 	testaux.asserteq(#res, 100, "Test 37.2: Should return 100 rows")
 
 	pool:close()
-end
+end)
 
 -- Test 38: test TIME type with negative values
-do
+testaux.case("Test 38: test TIME type with negative values", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1372,13 +1383,13 @@ do
 	res, err = pool:query("SELECT duration FROM time_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 38.2: Should retrieve negative TIME")
 	assert(res)
-	testaux.asserteq(res[1].duration:sub(1, 1), "-", "Test 38.3: Should maintain negative sign")
+	testaux.asserteq(res[1].duration, "-12:30:45", "Test 38.3: Preserve the complete negative TIME value")
 
 	pool:close()
-end
+end)
 
 -- Test 39: test prepared statement with all NULL parameters
-do
+testaux.case("Test 39: test prepared statement with all NULL parameters", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1401,34 +1412,12 @@ do
 	testaux.asserteq(res[1].val3, nil, "Test 39.5: val3 should be NULL")
 
 	pool:close()
-end
+end)
 
--- Test 40: test auto-reconnect after connection close
-do
-	local pool = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 0,  -- Don't cache connections
-	}
-
-	-- First query
-	local res, err = pool:query("SELECT 1")
-	testaux.assertneq(res, nil, "Test 40.1: First query should succeed")
-
-	-- Force connection timeout by waiting
-	time.sleep(2000)
-
-	-- Second query should auto-reconnect
-	res, err = pool:query("SELECT 2")
-	testaux.assertneq(res, nil, "Test 40.2: Should auto-reconnect")
-
-	pool:close()
-end
+-- Test 40 uses the protocol peer below.
 
 -- Test 41: test transaction auto-rollback on connection close without explicit commit/rollback
-do
+testaux.case("Test 41: test transaction auto-rollback on connection close without explicit commit/rollback", function()
 	local pool = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
@@ -1469,4 +1458,1003 @@ do
 	-- Cleanup
 	pool:query("DROP TABLE IF EXISTS test_autorollback")
 	pool:close()
+end)
+
+-- Test 42.1: Parameter metadata survives payload buffer growth
+testaux.case("Test 42.1: Parameter metadata survives payload buffer growth", function()
+	local first = string.rep("a", 20000)
+	local second = string.rep("b", 100000)
+	local packet = mysqlc.compose_stmt_execute(0x12345678, 12, 0,
+		first, nil, -2, 1.5, true, second, false, "", 7, nil, "tail", nil)
+	-- The first payload moves the initial buffer; the second forces another growth.
+	-- NULL parameters 2, 10 and 12 set bits 1, 9 and 11 respectively.
+	local expected = "\x17\x78\x56\x34\x12\x00\x01\x00\x00\x00" ..
+		"\x02\x0a\x01" ..
+		"\x0f\x00\x06\x00\x08\x00\x05\x00\x01\x00\x0f\x00" ..
+		"\x01\x00\x0f\x00\x08\x00\x06\x00\x0f\x00\x06\x00" ..
+		"\xfc\x20\x4e" .. first ..
+		"\xfe\xff\xff\xff\xff\xff\xff\xff" ..
+		"\x00\x00\x00\x00\x00\x00\xf8\x3f\x01" ..
+		"\xfd\xa0\x86\x01" .. second ..
+		"\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x04tail"
+	testaux.asserteq(packet, expected, "Test 42.1: Complete mixed-parameter wire packet")
+end)
+
+-- Test 42.2: The parameter type array can itself grow the buffer
+testaux.case("Test 42.2: NULL bitmap survives parameter metadata growth", function()
+	local params = {}
+	-- 5000 parameters are valid for COM_STMT_EXECUTE. Their 10000-byte type
+	-- array moves the buffer after its 625-byte NULL bitmap was reserved.
+	local packet = mysqlc.compose_stmt_execute(1, 5000, 0, table.unpack(params, 1, 5000))
+	local expected = "\x17\x01\x00\x00\x00\x00\x01\x00\x00\x00" ..
+		string.rep("\xff", 625) .. "\x01" .. string.rep("\x06\x00", 5000)
+	testaux.asserteq(packet, expected, "Test 42.2: Complete all-NULL wire packet")
+end)
+
+-- Test 43: INT24 binary rows use four-byte wire integers
+testaux.case("Test 43: INT24 binary rows preserve following columns", function()
+	local cases = {
+		{flags = 0, packet = "\x00\x00\x00\x00\x80\xff\x2a", value = -8388608},
+		{flags = 0, packet = "\x00\x00\xff\xff\x7f\x00\x2a", value = 8388607},
+		{flags = 0x20, packet = "\x00\x00\xff\xff\xff\x00\x2a", value = 16777215},
+	}
+	for i, case in ipairs(cases) do
+		local columns = {{"medium", 9, case.flags}, {"following", 1, 0}}
+		local row = mysqlc.parse_row_data_binary(case.packet, columns)
+		testaux.asserteq(row, {medium = case.value, following = 42},
+			"Test 43." .. i .. ": INT24 value and following TINYINT")
+	end
+end)
+
+-- Test 44: Compact DATETIME and TIMESTAMP rows retain the midnight component
+testaux.case("Test 44: Compact temporal values retain midnight", function()
+	local columns = {
+		{"date", 10, 0}, {"datetime", 12, 0}, {"timestamp", 7, 0}, {"following", 1, 0},
+	}
+	local packet = "\x00\x00" ..
+		"\x04\xe8\x07\x02\x1d\x04\xe8\x07\x02\x1d\x04\xe8\x07\x02\x1d\x2a"
+	local row = mysqlc.parse_row_data_binary(packet, columns)
+	testaux.asserteq(row, {
+		date = "2024-02-29",
+		datetime = "2024-02-29 00:00:00",
+		timestamp = "2024-02-29 00:00:00",
+		following = 42,
+	}, "Test 44: DATE format and DATETIME/TIMESTAMP midnight")
+end)
+
+do
+	local tcp = require "silly.net.tcp"
+	local hash = require "silly.crypto.hash"
+	local pkey = require "silly.crypto.pkey"
+	local MAX_PAYLOAD = 0xffffff
+	local OK_PACKET = "\0\0\0\2\0\0\0"
+	local EOF_PACKET = "\xfe\0\0\2\0"
+	local SCRAMBLE = "abcdefghijklmnopqrst"
+	local PUBLIC_KEY = [[-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApmUl+7J8zeWdOH6aiNwR
+SOcFePTxuAyYsAEewVtBCAEvLVGxQtrsVvd6UosEd0aO/Qz3hvV32wYzI0ZzjGGf
+y0lCCx9YB05SyYY+KpDwe/osMf4RtBS/jN1dVX7TiRQ3KsngMFSXp2aC6IpI5ngF
+0PS/o2qbwkU19FCELE6G5WnAfniUaf7XEwrhAkMAczJovqOu4BAhBColr7cQK7CQ
+K6VNEhQBzM/N/hGmIniPbC7kTjqyohWoLGPT+xQAe8WB39zbIHl+xEDoGAYaaI8I
+7TlcQWwCOIxdm+w67CQmC/FyGTX5fPoK96drushzwvAKphQrpQwT5MxTDvoE9xgb
+hQIDAQAB
+-----END PUBLIC KEY-----
+]]
+	local function openpool(opts, driver)
+		opts = opts or {}
+		opts.addr = opts.addr or "127.0.0.1:3306"
+		opts.user = opts.user or "root"
+		opts.password = opts.password or "root"
+		opts.max_open_conns = opts.max_open_conns or 1
+		opts.max_idle_conns = opts.max_idle_conns or 1
+		return (driver or mysql).open(opts)
+	end
+	local function readframe(sock)
+		local header = assert(sock:read(4, 3000))
+		local len, seq = string.unpack("<I3B", header)
+		local data = ""
+		if len > 0 then
+			data = assert(sock:read(len, 3000))
+		end
+		return data, seq
+	end
+	local function readmessage(sock)
+		local chunks = {}
+		local data, seq = readframe(sock)
+		local first_seq = seq
+		while #data == MAX_PAYLOAD do
+			chunks[#chunks + 1] = data
+			local next_seq
+			data, next_seq = readframe(sock)
+			assert(next_seq == (seq + 1) % 256, "fragment sequence")
+			seq = next_seq
+		end
+		chunks[#chunks + 1] = data
+		return table.concat(chunks), first_seq, seq
+	end
+	local function sendmessage(sock, data, seq)
+		local pos = 1
+		while #data - pos + 1 >= MAX_PAYLOAD do
+			assert(sock:write({string.pack("<I3B", MAX_PAYLOAD, seq),
+				data:sub(pos, pos + MAX_PAYLOAD - 1)}))
+			pos = pos + MAX_PAYLOAD
+			seq = (seq + 1) % 256
+		end
+		local tail = data:sub(pos)
+		assert(sock:write({string.pack("<I3B", #tail, seq), tail}))
+		return (seq + 1) % 256
+	end
+	local function greeting(sock, caps, plugin)
+		caps = caps or 0x00288201
+		plugin = plugin or "mysql_native_password"
+		local packet = "\x0a" .. string.pack("<zI4c8BI2BI2I2Bc10", "8.0.0", 1,
+			SCRAMBLE:sub(1, 8), 0, caps & 0xffff, 45, 2, caps >> 16, 21, "") ..
+			SCRAMBLE:sub(9) .. "\0" .. plugin .. "\0"
+		sendmessage(sock, packet, 0)
+		return readmessage(sock)
+	end
+	local function login(sock)
+		greeting(sock)
+		sendmessage(sock, OK_PACKET, 2)
+	end
+	local function checkpassword(sock, challenge)
+		local encrypted = readmessage(sock)
+		local private_key = assert(pkey.new(testaux.KEY_A))
+		local scrambled = assert(private_key:decrypt(encrypted, pkey.RSA_PKCS1_OAEP, "sha1"))
+		local password = {}
+		for i = 1, #scrambled do
+			password[i] = string.char(scrambled:byte(i) ~ challenge:byte((i - 1) % #challenge + 1))
+		end
+		assert(table.concat(password) == "root\0", "RSA password uses auth-switch challenge")
+	end
+	local function column(name, typ)
+		return "\3def\0\0\0" .. string.char(#name) .. name .. "\0\12" ..
+			string.pack("<I2I4BI2Bxx", 45, 0xffffff, typ or 3, 0, 0)
+	end
+	local function preparepeer(sock, fields, params, id)
+		local cmd, seq = readmessage(sock)
+		assert(seq == 0 and cmd:byte() == 0x16, "COM_STMT_PREPARE")
+		seq = sendmessage(sock, string.pack("<BI4I2I2BI2", 0, id or 1,
+			#fields, params or 0, 0, 0), 1)
+		for _ = 1, params or 0 do
+			seq = sendmessage(sock, column("?", 253), seq)
+		end
+		if params and params > 0 then
+			seq = sendmessage(sock, EOF_PACKET, seq)
+		end
+		for _, col in ipairs(fields) do
+			seq = sendmessage(sock, col, seq)
+		end
+		if #fields > 0 then
+			sendmessage(sock, EOF_PACKET, seq)
+		end
+		cmd, seq = readmessage(sock)
+		assert(seq == 0 and cmd:byte() == 0x17, "COM_STMT_EXECUTE")
+		return cmd
+	end
+	local function resulthead(sock, cols, seq)
+		seq = sendmessage(sock, string.char(#cols), seq)
+		for _, col in ipairs(cols) do
+			seq = sendmessage(sock, col, seq)
+		end
+		return sendmessage(sock, EOF_PACKET, seq)
+	end
+	local function withpeer(port, opts, handler, body, driver)
+		local finished = channel.new()
+		local sockets = {}
+		local listener = assert(tcp.listen {
+			addr = "127.0.0.1:" .. port,
+			accept = function(sock)
+				sockets[#sockets + 1] = sock
+				local ok, err = pcall(handler, sock)
+				sock:close()
+				finished:push({ok = ok, err = err})
+			end,
+		})
+		opts = opts or {}
+		opts.addr = "127.0.0.1:" .. port
+		local pool = openpool(opts, driver)
+		local ok, err = pcall(body, pool)
+		pool:close()
+		listener:close()
+		for _, sock in ipairs(sockets) do
+			sock:close()
+		end
+		for _ = 1, #sockets do
+			local result = testaux.await(finished, "MySQL peer finished")
+			if not result.ok then
+				if ok then
+					err = result.err
+				else
+					err = err .. "\nMySQL peer: " .. result.err
+				end
+				ok = false
+			end
+		end
+		assert(ok, err)
+	end
+
+	testaux.case("Test 15: A queued request resumes when capacity is returned", function()
+		withpeer(33115, {max_idle_conns = 0}, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock) == "\3COMMIT")
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local tx = assert(pool:begin())
+			local done = forkresult(function()
+				return pool:ping()
+			end)
+			testaux.asserteq(#pool.waiting_for_conn, 1, "Test 15.1: Wait for the only session")
+			assert(tx:commit())
+			tx:close()
+			assert(awaitresult(done, "queued request"))
+			testaux.asserteq(pool.open_count, 0, "Test 15.2: Final release frees the slot")
+		end)
+	end)
+
+	testaux.case("Test 40: Replace an idle connection after server EOF", function()
+		local errno = require "silly.errno"
+		local release = channel.new()
+		local attempts = 0
+		withpeer(33140, nil, function(sock)
+			attempts = attempts + 1
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+			if attempts == 1 then
+				testaux.await(release, "connection returned to the idle pool")
+			end
+		end, function(pool)
+			assert(pool:ping())
+			local idle = pool.conns_idle[1].fd
+			release:push(true)
+			local data, err = idle:read(1, 3000)
+			assert(not data and err == errno.EOF, "idle socket received server EOF")
+			local ok, perr = pool:ping()
+			assert(ok, perr and perr.message)
+			testaux.asserteq(attempts, 2, "Test 40.1: First request after EOF uses a new session")
+			testaux.asserteq(pool.open_count, 1, "Test 40.2: Retire the previous session once")
+		end)
+	end)
+
+	testaux.case("Test 45.1: Idle expiration releases pool capacity", function()
+		local pool = openpool {max_idle_time = 1}
+		assert(pool:ping())
+		testaux.elapse(2200)
+		testaux.asserteq(pool.open_count, 0, "Test 45.1: Expired connection is not counted")
+		assert(awaitresult(forkresult(function()
+			return pool:ping()
+		end), "replacement after idle expiration"))
+		pool:close()
+	end)
+
+	testaux.case("Test 45.2: Lifetime expiration uses creation time", function()
+		local pool = openpool {max_open_conns = 0, max_lifetime = 60}
+		assert(pool:ping())
+		local old = pool.conns_idle[1]
+		local sock = old.fd
+		old.created_at = old.created_at - 60000
+		assert(pool:ping())
+		testaux.assertneq(pool.conns_idle[1].fd, sock, "Test 45.2: Lifetime is independent of return time")
+		testaux.asserteq(pool.open_count, 1, "Test 45.3: Replacing expired connection preserves count")
+		pool:close()
+	end)
+
+	testaux.case("Test 45.3: Crossing a second boundary does not expire a session", function()
+		local now = 990
+		local monotonic = time.monotonic
+		time.monotonic = function()
+			return now
+		end
+		local ok, driver = pcall(dofile, "lualib/silly/store/mysql.lua")
+		time.monotonic = monotonic
+		assert(ok, driver)
+		local attempts = 0
+		withpeer(33145, {max_idle_time = 1, max_lifetime = 1}, function(sock)
+			attempts = attempts + 1
+			login(sock)
+			for _ = 1, 2 do
+				assert(readmessage(sock) == "\x0e", "keep the session for a full second")
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			assert(pool:ping())
+			now = 1010
+			assert(pool:ping())
+			testaux.asserteq(attempts, 1, "Test 45.3: Reuse a 20 ms old connection")
+		end, driver)
+	end)
+
+	testaux.case("Test 46: Broken connection releases a waiting request", function()
+		local pool = openpool()
+		local tx = assert(pool:begin())
+		local done = forkresult(function()
+			return pool:ping()
+		end)
+		tx.conn.fd:close()
+		local ok = tx:ping()
+		assert(not ok)
+		tx:close()
+		local ok, err = awaitresult(done, "waiter after broken connection")
+		assert(ok, err and err.message)
+		pool:close()
+	end)
+
+	testaux.case("Test 46.1: Failed login releases capacity to the next waiter", function()
+		local authenticating, release = channel.new(), channel.new()
+		local attempts = 0
+		withpeer(33146, nil, function(sock)
+			attempts = attempts + 1
+			if attempts == 1 then
+				greeting(sock)
+				authenticating:push(true)
+				testaux.await(release, "release failed login")
+				sendmessage(sock, "\xff" .. string.pack("<I2", 1045) .. "#28000Access denied", 2)
+			else
+				login(sock)
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			local first = forkresult(function()
+				return pool:ping()
+			end)
+			testaux.await(authenticating, "first login is in flight")
+			local second = forkresult(function()
+				return pool:ping()
+			end)
+			release:push(true)
+			local result, err = awaitresult(first, "failed login returns")
+			testaux.asserteq(result, nil, "Test 46.1: Failed login is rejected")
+			testaux.asserteq(err.errno, 1045, "Test 46.2: Preserve login error")
+			assert(awaitresult(second, "waiter after failed login"))
+			testaux.asserteq(attempts, 2, "Test 46.3: Waiter creates a replacement connection")
+		end)
+	end)
+
+	testaux.case("Test 47: Pool close rejects waiting and subsequent requests", function()
+		local pool = openpool()
+		local tx = assert(pool:begin())
+		local done = forkresult(function()
+			return pool:query("SELECT 1")
+		end)
+		pool:close()
+		local result, err = awaitresult(done, "waiter after pool close")
+		testaux.asserteq(result, nil, "Test 47.1: Waiting query cannot execute after close")
+		testaux.asserteq(err.message, "pool is closed", "Test 47.2: Waiting query reports pool closure")
+		for _, method in ipairs({"ping", "begin", "query"}) do
+			local result, err = pool[method](pool, "SELECT 1")
+			testaux.asserteq(result, nil, "Test 47.3: Closed pool rejects " .. method)
+			testaux.asserteq(err.message, "pool is closed", "Test 47.4: Closed pool error")
+		end
+		tx:close()
+	end)
+
+	testaux.case("Test 48: Pool close wins an in-flight handshake", function()
+		local errno = require "silly.errno"
+		local authenticating, closed = channel.new(), channel.new()
+		withpeer(33148, nil, function(sock)
+			greeting(sock)
+			authenticating:push(true)
+			-- Withhold the login response until the client closes the socket.
+			local data, err = sock:read(1)
+			closed:push({data, err})
+		end, function(pool)
+			local done = forkresult(function()
+				return pool:ping()
+			end)
+			testaux.await(authenticating, "peer received the handshake response")
+			pool:close()
+			local result, err = awaitresult(done, "handshake after pool close")
+			testaux.asserteq(result, nil, "Test 48.1: Closing pool cancels acquisition")
+			testaux.asserteq(err.message, "pool is closed", "Test 48.2: Handshake reports pool closure")
+			testaux.asserteq(pool.open_count, 0, "Test 48.3: Release the handshake slot once")
+			local peer = testaux.await(closed, "peer saw the handshake socket close")
+			testaux.asserteq(peer[1], nil, "Test 48.4: No command during authentication")
+			testaux.asserteq(peer[2], errno.EOF, "Test 48.5: Client closed the socket")
+		end)
+	end)
+
+	testaux.case("Test 49: Repeated close cannot affect a later transaction", function()
+		local pool = openpool {max_idle_conns = 2}
+		local old = assert(pool:begin())
+		assert(old:commit())
+		old:close()
+		old:close()
+		local current = assert(pool:begin())
+		testaux.assertneq(old, current, "Test 49.1: Each checkout has its own transaction handle")
+		testaux.asserteq(old.connection_id, current.connection_id, "Test 49.1b: Reuse the same session")
+		old:close()
+		local status = assert(current:ping()).server_status
+		testaux.asserteq(status & 1, 1, "Test 49.2: Old handle cannot clear SERVER_STATUS_IN_TRANS")
+		local result, err = old:query("SELECT 1")
+		testaux.asserteq(result, nil, "Test 49.3: Closed handle cannot issue a query")
+		testaux.assertneq(err, nil, "Test 49.4: Closed handle reports an error")
+		assert(current:rollback())
+		current:close()
+		pool:close()
+		testaux.asserteq(pool.open_count, 0, "Test 49.5: Connection is destroyed once")
+	end)
+
+	testaux.case("Test 50: Native authentication without lenenc capability", function()
+		withpeer(33150, nil, function(sock)
+			local response = greeting(sock, 0x00088201)
+			local user, token, database, plugin = string.unpack("<zs1zz", response, 33)
+			local sha = hash.new("sha1")
+			local stage1 = hash.digest(sha, "root")
+			local stage3 = hash.digest(sha, SCRAMBLE .. hash.digest(sha, stage1))
+			local expected = {}
+			for i = 1, #stage1 do
+				expected[i] = string.char(stage1:byte(i) ~ stage3:byte(i))
+			end
+			assert(user == "root" and database == "" and plugin == "mysql_native_password",
+				"native plugin name in handshake response")
+			assert(token == table.concat(expected), "native token uses complete scramble")
+			sendmessage(sock, OK_PACKET, 2)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local ok, err = pool:ping()
+			assert(ok, err and err.message)
+		end)
+	end)
+
+	testaux.case("Test 51: Full authentication uses the auth-switch challenge", function()
+		local challenge = "ABCDEFGHIJKLMNOPQRST"
+		withpeer(33151, nil, function(sock)
+			greeting(sock)
+			sendmessage(sock, "\xfecaching_sha2_password\0" .. challenge .. "\0", 2)
+			local token, seq = readmessage(sock)
+			assert(#token == 32 and seq == 3, "caching_sha2 token")
+			sendmessage(sock, "\1\4", 4)
+			local request = readmessage(sock)
+			assert(request == "\2", "public key requested")
+			sendmessage(sock, "\1" .. PUBLIC_KEY, 6)
+			checkpassword(sock, challenge)
+			sendmessage(sock, OK_PACKET, 8)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local ok, err = pool:ping()
+			assert(ok, err and err.message)
+		end)
+	end)
+
+	testaux.case("Test 52: Query errors during row transmission terminate the result", function()
+		withpeer(33152, nil, function(sock)
+			login(sock)
+			local cols = {column("value", 3)}
+			preparepeer(sock, cols)
+			local seq = resulthead(sock, cols, 1)
+			seq = sendmessage(sock, "\0\0" .. string.pack("<i4", 7), seq)
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1317) ..
+				"#70100Query execution was interrupted", seq)
+			local cmd = readmessage(sock)
+			assert(cmd:byte() == 0x0e, "connection reusable after result ERR")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local rows, err = awaitresult(forkresult(function()
+				return pool:query("SELECT value")
+			end), "result ERR returns without another read")
+			testaux.asserteq(rows, nil, "Test 52.1: Interrupted result is not returned")
+			testaux.asserteq(err.errno, 1317, "Test 52.2: Preserve server error code")
+			assert(pool:ping())
+		end)
+	end)
+
+	testaux.case("Test 53: Multiple resultsets use their own column definitions", function()
+		withpeer(33153, nil, function(sock)
+			login(sock)
+			preparepeer(sock, {})
+			local seq = resulthead(sock, {column("first", 3)}, 1)
+			seq = sendmessage(sock, "\0\0" .. string.pack("<i4", 7), seq)
+			seq = sendmessage(sock, "\xfe\0\0\x0a\0", seq)
+			seq = resulthead(sock, {column("second", 253)}, seq)
+			seq = sendmessage(sock, "\0\0\3two", seq)
+			seq = sendmessage(sock, "\xfe\0\0\x0a\0", seq)
+			sendmessage(sock, OK_PACKET, seq)
+			assert(readmessage(sock):byte() == 0x0e, "all resultsets drained before ping")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local rows, err = pool:query("CALL multi()")
+			assert(rows, err and err.message)
+			testaux.asserteq(rows, {{first = 7}, {second = "two"}}, "Test 53.1: Decode each resultset")
+			assert(pool:ping())
+		end)
+	end)
+
+	for i, size in ipairs({MAX_PAYLOAD - 1, MAX_PAYLOAD, MAX_PAYLOAD + 1}) do
+		testaux.case("Test 54." .. i .. ": Outgoing packet boundary " .. size, function()
+			withpeer(33160 + i, {max_packet_size = 64 * 1024 * 1024}, function(sock)
+				login(sock)
+				local data, first, last = readmessage(sock)
+				assert(#data == size and data:sub(1, 5) == "\x16DO '", "complete prepare payload")
+				assert(first == 0 and last == (size >= MAX_PAYLOAD and 1 or 0), "command fragments")
+				sendmessage(sock, string.pack("<BI4I2I2BI2", 0, 1, 0, 0, 0, 0), (last + 1) % 256)
+				assert(readmessage(sock):byte() == 0x17)
+				sendmessage(sock, OK_PACKET, 1)
+			end, function(pool)
+				local sql = "DO '" .. string.rep("x", size - 6) .. "'"
+				local result, err = pool:query(sql)
+				assert(result, err and err.message)
+			end)
+			collectgarbage("collect")
+		end)
+	end
+	for i, size in ipairs({MAX_PAYLOAD - 1, MAX_PAYLOAD, MAX_PAYLOAD + 1}) do
+		testaux.case("Test 54." .. (i + 3) .. ": Incoming packet boundary " .. size, function()
+			withpeer(33170 + i, {max_packet_size = size}, function(sock)
+				login(sock)
+				local cols = {column("payload", 253)}
+				preparepeer(sock, cols)
+				local seq = resulthead(sock, cols, 1)
+				local n = size - 6
+				local row = "\0\0\xfd" .. string.pack("<I3", n) .. string.rep("x", n - 1) .. "z"
+				seq = sendmessage(sock, row, seq)
+				sendmessage(sock, EOF_PACKET, seq)
+			end, function(pool)
+				local rows, err = pool:query("SELECT payload")
+				assert(rows, err and err.message)
+				testaux.asserteq(#rows[1].payload, size - 6, "Test 54: Complete logical row length")
+				testaux.asserteq(rows[1].payload:sub(-1), "z", "Test 54: Final fragment preserved")
+			end)
+			collectgarbage("collect")
+		end)
+	end
+
+	testaux.case("Test 54.7: Multiple full fragments wrap packet sequence", function()
+		local size = 2 * MAX_PAYLOAD
+		withpeer(33177, {max_packet_size = size}, function(sock)
+			login(sock)
+			local cols = {column("payload", 253)}
+			preparepeer(sock, cols)
+			local seq = resulthead(sock, cols, 1)
+			for _ = 1, 251 do
+				seq = sendmessage(sock, "\0\0\1s", seq)
+			end
+			assert(seq == 255, "large row begins at sequence 255")
+			local n = size - 11
+			local row = "\0\0\xfe" .. string.pack("<I8", n) .. string.rep("x", n - 1) .. "z"
+			seq = sendmessage(sock, row, seq)
+			assert(seq == 2, "two full fragments and empty terminator wrap through zero")
+			sendmessage(sock, EOF_PACKET, seq)
+		end, function(pool)
+			local rows, err = pool:query("SELECT payload")
+			assert(rows, err and err.message)
+			testaux.asserteq(#rows, 252, "Test 54.7: All rows preserved across sequence wrap")
+			testaux.asserteq(rows[1].payload, "s", "Test 54.8: Preceding row preserved")
+			testaux.asserteq(#rows[252].payload, size - 11, "Test 54.9: Full-size fragments reassembled")
+			testaux.asserteq(rows[252].payload:sub(-1), "z", "Test 54.10: Final data byte preserved")
+		end)
+		collectgarbage("collect")
+	end)
+
+	testaux.case("Test 54.8: Reject an oversized packet before reading its payload", function()
+		withpeer(33178, {max_packet_size = 128}, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			assert(sock:write(string.pack("<I3B", 129, 1)))
+		end, function(pool)
+			local result, err = pool:ping()
+			testaux.asserteq(result, nil, "Test 54.8: Reject oversized response")
+			testaux.assertcontains(err.message, "max_packet_size", "Test 54.8: Reject at the header")
+			testaux.asserteq(pool.open_count, 0, "Test 54.8: Discard the session with unread data")
+		end)
+	end)
+
+	testaux.case("Test 55.2: Closed sessions do not retain SQL packets globally", function()
+		withpeer(33157, {max_idle_conns = 0}, function(sock)
+			login(sock)
+			preparepeer(sock, {})
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			collectgarbage("collect")
+			collectgarbage("collect")
+			local before = collectgarbage("count")
+			for i = 1, 24 do
+				local sql = "DO '" .. string.rep("x", 65536) .. i .. "'"
+				assert(pool:query(sql))
+			end
+			collectgarbage("collect")
+			collectgarbage("collect")
+			local retained = collectgarbage("count") - before
+			testaux.assertlt(retained, 512, "Test 55.2: 1.5MB of one-shot SQL is collectible")
+		end)
+	end)
+
+	testaux.case("Test 56: Initial ERR packets preserve messages without SQLSTATE", function()
+		local packet = "\xff" .. string.pack("<I2", 1040) .. "Too many connections"
+		local err = mysqlc.parse_err_packet(packet)
+		testaux.asserteq(err, {type = "ERR", errno = 1040, message = "Too many connections"},
+			"Test 56.1: Error without SQLSTATE preserves the first character")
+		local empty = mysqlc.parse_err_packet("\xff" .. string.pack("<I2", 1040))
+		testaux.asserteq(empty.message, "", "Test 56.2: Empty error message is valid")
+		withpeer(33180, nil, function(sock)
+			sendmessage(sock, packet, 0)
+		end, function(pool)
+			local result, err = pool:ping()
+			testaux.asserteq(result, nil, "Test 56.3: Reject the connection")
+			testaux.asserteq(err.message, "Too many connections", "Test 56.4: Preserve initial server error")
+			testaux.asserteq(pool.open_count, 0, "Test 56.5: Rejected connection releases capacity")
+		end)
+	end)
+
+	testaux.case("Test 57.1: Invalid DATETIME wire lengths are rejected", function()
+		for _, length in ipairs({1, 2, 3, 5, 6, 8, 9, 10, 12, 255}) do
+			local res, err = mysqlc.parse_row_data_binary("\0\0" .. string.char(length) ..
+				"\xe8\7\2\29\12\30\45\0\0\0\0", {{"value", 12, 0}})
+			assert_parse_error(res, err, "invalid timestamp length", "Test 57.1: Reject length " .. length)
+		end
+	end)
+
+	testaux.case("Test 57.2: Invalid TIME wire lengths are rejected", function()
+		for _, length in ipairs({1, 4, 7, 9, 11, 13, 255}) do
+			local res, err = mysqlc.parse_row_data_binary("\0\0" .. string.char(length) ..
+				string.rep("\0", 12), {{"value", 11, 0}})
+			assert_parse_error(res, err, "invalid time length", "Test 57.2: Reject length " .. length)
+		end
+	end)
+
+	testaux.case("Test 57.3: Oversized decoded timestamps are rejected", function()
+		local res, err = mysqlc.parse_row_data_binary("\0\0\11" ..
+			string.pack("<I2BBBBBI4", 65535, 255, 255, 255, 255, 255, 0xffffffff),
+			{{"value", 12, 0}})
+		assert_parse_error(res, err, "timestamp is too long", "Test 57.3: Formatting cannot read past its output buffer")
+	end)
+
+	testaux.case("Test 57.4: Malformed binary row returns ERR and retires session", function()
+		local attempts = 0
+		withpeer(33190, nil, function(sock)
+			attempts = attempts + 1
+			login(sock)
+			if attempts == 1 then
+				local cols = {column("value", 12)}
+				preparepeer(sock, cols)
+				local seq = resulthead(sock, cols, 1)
+				sendmessage(sock, "\0\0\x05\xe8\7\2\29\0", seq)
+			else
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			local res, err = pool:query("SELECT value")
+			testaux.asserteq(res, nil, "Test 57.4: Malformed row returns nil instead of throwing")
+			testaux.assertcontains(err.message, "invalid timestamp length", "Test 57.5: Preserve decode error")
+			testaux.asserteq(pool.open_count, 0, "Test 57.6: Broken session is retired")
+			assert(pool:ping())
+			testaux.asserteq(attempts, 2, "Test 57.7: Next request uses fresh session")
+		end)
+	end)
+
+	testaux.case("Test 58: Large bound parameters use eight-byte length encoding", function()
+		local size = 0x1000000
+		withpeer(33181, {max_packet_size = 64 * 1024 * 1024}, function(sock)
+			login(sock)
+			local packet = preparepeer(sock, {}, 2)
+			assert(#packet == size + 25, "complete execute payload")
+			assert(packet:sub(11, 17) == "\2\1\15\0\6\0\xfe", "parameter metadata and length marker")
+			assert(string.unpack("<I8", packet, 18) == size, "eight-byte length")
+			assert(packet:sub(26, 26) == "x" and packet:sub(-1) == "z", "complete parameter bytes")
+			sendmessage(sock, OK_PACKET, 2)
+		end, function(pool)
+			local result, err = pool:query("DO ?, ?", string.rep("x", size - 1) .. "z", nil)
+			assert(result, err and err.message)
+		end)
+		collectgarbage("collect")
+	end)
+
+	testaux.case("Test 59: Length-encoded integers distinguish NULL and truncation", function()
+		local value, pos, lerr = mysqlc.parse_lenenc("\xfb", 1)
+		testaux.asserteq(value, nil, "Test 59.1: NULL marker is not integer zero")
+		testaux.asserteq(pos, 2, "Test 59.2: NULL marker advances one byte")
+		testaux.asserteq(lerr, nil, "Test 59.2b: NULL marker has no error")
+		for _, case in ipairs({
+			{"", "read_lenenc"}, {"\xfc\1", "read_uint16le"},
+			{"\xfd\1\2", "read_uint24le"}, {"\xfe" .. string.rep("\0", 7), "read_uint64le"},
+			{"\xff", "invalid lenenc"},
+		}) do
+			local v, p, err = mysqlc.parse_lenenc(case[1], 1)
+			testaux.asserteq(v, nil, "Test 59.3: Reject malformed length encoding value")
+			assert_parse_error(p, err, case[2], "Test 59.3: Reject malformed length encoding")
+		end
+		local res, err = mysqlc.parse_row_data_binary("\0\0\xfb", {{"value", 253, 0}})
+		assert_parse_error(res, err, "read_lenenc is null", "Test 59.4: Non-NULL binary string cannot use NULL length")
+		res, err = mysqlc.parse_row_data_binary("\0\0\5ab", {{"value", 253, 0}})
+		assert_parse_error(res, err, "lenenc_string pos out of range", "Test 59.5: Truncated string value is rejected")
+		res, err = mysqlc.parse_err_packet("\xff\x28\4#HY")
+		assert_parse_error(res, err, "sqlstate pos out of range", "Test 59.6: Truncated SQLSTATE is rejected")
+		res, err = mysqlc.parse_ok_packet(OK_PACKET .. "\5ab")
+		assert_parse_error(res, err, "lenenc_string", "Test 59.7: Truncated OK info is rejected")
+		res, err = mysqlc.parse_row_data_binary("\0", {{"value", 3, 0}})
+		assert_parse_error(res, err, "NULL bitmap", "Test 59.8: Row header cannot replace the NULL bitmap")
+		res, err = mysqlc.parse_row_data_binary("\0\0", {{"value", 1, 0}})
+		assert_parse_error(res, err, "read_uint8 pos out of range", "Test 59.9: Non-NULL TINYINT requires a value byte")
+	end)
+
+	for i, plugin in ipairs({"mysql_native_password", "caching_sha2_password"}) do
+		testaux.case("Test 60." .. i .. ": Empty password with " .. plugin, function()
+			withpeer(33182 + i, {password = ""}, function(sock)
+				local response = greeting(sock, nil, plugin)
+				local _, token = string.unpack("<zs1", response, 33)
+				assert(token == "", "empty password has no challenge token")
+				sendmessage(sock, OK_PACKET, 2)
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end, function(pool)
+				assert(pool:ping())
+			end)
+		end)
+	end
+
+	testaux.case("Test 60.3: Fast SHA2 authentication consumes the final OK", function()
+		withpeer(33185, nil, function(sock)
+			greeting(sock, nil, "caching_sha2_password")
+			sendmessage(sock, "\1\3", 2)
+			sendmessage(sock, OK_PACKET, 3)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1053) .. "#08S01Server shutdown", 1)
+		end, function(pool)
+			local result, err = pool:ping()
+			testaux.asserteq(result, nil, "Test 60.3: PING error is not confused with login OK")
+			testaux.asserteq(err.errno, 1053, "Test 60.4: Preserve PING server error")
+		end)
+	end)
+
+	testaux.case("Test 60.4: SHA256 authentication switch completes RSA exchange", function()
+		local challenge = "ABCDEFGHIJKLMNOPQRST"
+		withpeer(33187, nil, function(sock)
+			greeting(sock)
+			sendmessage(sock, "\xfesha256_password\0" .. challenge .. "\0", 2)
+			assert(readmessage(sock) == "\1", "SHA256 public key request")
+			sendmessage(sock, "\1" .. PUBLIC_KEY, 4)
+			checkpassword(sock, challenge)
+			sendmessage(sock, OK_PACKET, 6)
+			for _ = 1, 2 do
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			assert(pool:ping())
+			assert(pool:ping())
+		end)
+	end)
+
+	testaux.case("Test 60.5: Early SHA256 login OK leaves a usable session", function()
+		withpeer(33192, nil, function(sock)
+			greeting(sock)
+			sendmessage(sock, "\xfesha256_password\0" .. SCRAMBLE .. "\0", 2)
+			assert(readmessage(sock) == "\1")
+			sendmessage(sock, OK_PACKET, 4)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock) == "\3ROLLBACK")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local tx<close> = assert(pool:begin())
+			local result, err = tx:rollback()
+			assert(result, err and err.message)
+		end)
+	end)
+
+	testaux.case("Test 61: Failed COMMIT still rolls back on close", function()
+		withpeer(33186, nil, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, "\0\0\0\3\0\0\0", 1)
+			assert(readmessage(sock) == "\3COMMIT")
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1180) .. "#HY000Commit failed", 1)
+			assert(readmessage(sock) == "\3ROLLBACK", "failed COMMIT cannot suppress rollback")
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local tx = assert(pool:begin())
+			local result, err = tx:commit()
+			testaux.asserteq(result, nil, "Test 61.1: COMMIT failure is reported")
+			testaux.asserteq(err.errno, 1180, "Test 61.2: Preserve commit error")
+			tx:close()
+			assert(pool:ping())
+		end)
+	end)
+
+	testaux.case("Test 62: Invalid parameters retire their acquired session", function()
+		local pool = openpool()
+		assert_error(function()
+			pool:query("SELECT ?", {})
+		end, "invalid parameter type", "Test 62.1: Reject unsupported parameter type")
+		testaux.asserteq(pool.open_count, 0, "Test 62.2: Error does not leak a pool slot")
+		assert_error(function()
+			pool:query("SELECT ?", 1, 2)
+		end, "require param_count", "Test 62.3: Reject incorrect parameter count")
+		testaux.asserteq(pool.open_count, 0, "Test 62.4: Argument mismatch does not leak a pool slot")
+		assert(pool:ping())
+		pool:close()
+	end)
+
+	testaux.case("Test 63: EOF during result metadata retires the session", function()
+		local attempts = 0
+		withpeer(33188, nil, function(sock)
+			attempts = attempts + 1
+			login(sock)
+			if attempts == 1 then
+				preparepeer(sock, {column("value", 3)})
+				sendmessage(sock, "\1", 1)
+			else
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			local errno = require "silly.errno"
+			local result, err = pool:query("SELECT value")
+			testaux.asserteq(result, nil, "Test 63.1: Truncated metadata returns no rows")
+			testaux.assertcontains(err.message, errno.EOF, "Test 63.2: Preserve transport closure")
+			testaux.asserteq(pool.open_count, 0, "Test 63.3: Failed reader releases its slot")
+			assert(pool:ping())
+			testaux.asserteq(attempts, 2, "Test 63.4: Subsequent request uses a fresh session")
+		end)
+	end)
+
+	testaux.case("Test 64: Failed automatic rollback wakes a waiting request", function()
+		local attempts = 0
+		withpeer(33189, nil, function(sock)
+			attempts = attempts + 1
+			login(sock)
+			if attempts == 1 then
+				assert(readmessage(sock) == "\3BEGIN")
+				sendmessage(sock, "\0\0\0\3\0\0\0", 1)
+				assert(readmessage(sock) == "\3ROLLBACK")
+				sendmessage(sock, "\xff" .. string.pack("<I2", 1317) .. "#70100Rollback interrupted", 1)
+			else
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			local tx = assert(pool:begin())
+			local done = forkresult(function()
+				return pool:ping()
+			end)
+			tx:close()
+			assert(awaitresult(done, "waiter after failed rollback"))
+			testaux.asserteq(attempts, 2, "Test 64.1: Failed rollback session is not reused")
+			testaux.asserteq(pool.open_count, 1, "Test 64.2: Replacement owns the single pool slot")
+		end)
+	end)
+
+	testaux.case("Test 66: Negative max_open_conns keeps the pool unlimited", function()
+		withpeer(33195, {max_open_conns = -1}, function(sock)
+			login(sock)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			assert(awaitresult(forkresult(function()
+				return pool:ping()
+			end), "ping with negative limit"))
+		end)
+	end)
+
+	testaux.case("Test 67: Transaction handles expose session identity", function()
+		withpeer(33196, nil, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, "\0\0\0\3\0\0\0", 1)
+			assert(readmessage(sock) == "\3ROLLBACK")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local tx = assert(pool:begin())
+			testaux.asserteq(tx.connection_id, 1, "Test 67.1: Connection id")
+			testaux.asserteq(tx.server_version, "8.0.0", "Test 67.2: Server version")
+			tx:close()
+			testaux.asserteq(tx.connection_id, 1, "Test 67.3: Connection id persists after close")
+			testaux.asserteq(tx.server_version, "8.0.0", "Test 67.4: Server version persists after close")
+		end)
+	end)
+
+	testaux.case("Test 68: Decode errors report the first failure without packet contents", function()
+		local _, pos, err = mysqlc.parse_lenenc("\1", math.mininteger)
+		assert_parse_error(pos, err, "read_lenenc", "Test 68.1: Invalid starting position")
+		local data = "\0\0\xfc\0\4" .. string.rep("a", 1024) .. "\xfc\1"
+		local row, err = mysqlc.parse_row_data_binary(data, {{"a", 253, 0}, {"b", 253, 0}})
+		assert_parse_error(row, err, "read_uint16le", "Test 68.2: Preserve the first read error")
+		testaux.assertcontains(err, "parse_row_data_binary", "Test 68.3: Identify the parser")
+		testaux.asserteq(#err < 160, true, "Test 68.4: Diagnostic size is independent of row size")
+		local pkt, err = mysqlc.parse_err_packet("\xff\xff\xff\1\1\2\0\0\0\3abc")
+		assert_parse_error(pkt, err, "progress", "Test 68.5: Unnegotiated progress is not a final ERR")
+	end)
+
+	testaux.case("Test 69: Reject malformed column definitions and binary rows", function()
+		local col, err = mysqlc.parse_column_def(column("v"):sub(1, -2))
+		assert_parse_error(col, err, "column", "Test 69.1: Truncated fixed fields")
+		local cols = {{"v", 1, 0}}
+		col, err = mysqlc.parse_column_def(column("v"):sub(1, -14) .. "\11" .. column("v"):sub(-12))
+		assert_parse_error(col, err, "column", "Test 69.1b: Invalid fixed field length")
+		local eof, eerr = mysqlc.parse_eof_packet(EOF_PACKET .. "\0")
+		assert_parse_error(eof, eerr, "EOF", "Test 69.1c: Reject extra bytes after status")
+		local row, err = mysqlc.parse_row_data_binary("\1\0\2", cols)
+		assert_parse_error(row, err, "header", "Test 69.2: Wrong row header")
+		row, err = mysqlc.parse_row_data_binary("\0\0\2\3", cols)
+		assert_parse_error(row, err, "trailing", "Test 69.3: Extra row data")
+	end)
+
+	testaux.case("Test 70: Invalid result metadata retires the connection", function()
+		local cases = {
+			{"field count", "\xfe" .. string.rep("\xff", 8)},
+			{"field count", "\xfc\0\0"},
+			{"field count", "\1\0"},
+			{"EOF", "\1", "\xfe"},
+			{"EOF", "\1", EOF_PACKET .. "\0"},
+		}
+		local attempt = 0
+		withpeer(33197, nil, function(sock)
+			attempt = attempt + 1
+			login(sock)
+			local col = column("v")
+			preparepeer(sock, {col})
+			local case = cases[attempt]
+			sendmessage(sock, case[2], 1)
+			if case[3] then
+				sendmessage(sock, col, 2)
+				sendmessage(sock, case[3], 3)
+			end
+		end, function(pool)
+			for _, case in ipairs(cases) do
+				local reason = case[1]
+				local rows, err = pool:query("SELECT v")
+				testaux.asserteq(rows, nil, "Test 70.1: Invalid metadata returns no rows")
+				testaux.assertcontains(err.message, reason, "Test 70.2: Report invalid " .. reason)
+				testaux.asserteq(pool.open_count, 0, "Test 70.3: Release failed session")
+			end
+		end)
+	end)
+
+	testaux.case("Test 71: Login and commands require complete OK packets", function()
+		local attempt = 0
+		withpeer(33198, nil, function(sock)
+			attempt = attempt + 1
+			if attempt == 1 then
+				greeting(sock)
+				sendmessage(sock, "\0", 2)
+				return
+			end
+			login(sock)
+			if attempt == 2 then
+				assert(readmessage(sock) == "\3BEGIN")
+				sendmessage(sock, "\0", 1)
+			else
+				assert(readmessage(sock) == "\x0e")
+				sendmessage(sock, "\1" .. OK_PACKET:sub(2), 1)
+			end
+		end, function(pool)
+			for _, method in ipairs({"ping", "begin", "ping"}) do
+				local result, err = pool[method](pool)
+				testaux.asserteq(result, nil, "Test 71.1: Reject malformed OK")
+				testaux.assertcontains(err.message, "parse_ok_packet", "Test 71.2: Report OK decode error")
+				testaux.asserteq(pool.open_count, 0, "Test 71.3: Release failed session")
+			end
+		end)
+	end)
+
+	testaux.case("Test 73: Exceptional transaction cleanup releases the session without waiting", function()
+		local errno = require "silly.errno"
+		local closed = channel.new()
+		withpeer(33199, nil, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, "\0\0\0\3\0\0\0", 1)
+			local data, err = sock:read(1, 3000)
+			closed:push({data, err})
+		end, function(pool)
+			local ok, err = pcall(function()
+				local tx<close> = assert(pool:begin())
+				error("abort transaction")
+			end)
+			assert(not ok and err:find("abort transaction", 1, true), err)
+			testaux.asserteq(pool.open_count, 0, "Test 73.1: Release the slot during unwinding")
+			local peer = testaux.await(closed, "transaction socket closed")
+			assert(not peer[1] and peer[2] == errno.EOF, "no command during error cleanup")
+		end)
+	end)
 end
