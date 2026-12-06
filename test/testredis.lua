@@ -1,6 +1,8 @@
 local silly = require "silly"
 local task = require "silly.task"
 local time = require "silly.time"
+local tcp = require "silly.net.tcp"
+local channel = require "silly.sync.channel"
 local waitgroup = require "silly.sync.waitgroup"
 local redis = require "silly.store.redis"
 local testaux = require "test.testaux"
@@ -939,6 +941,318 @@ testaux.case("Test 18: First reconnect closes, queued coroutines get 'active clo
 	testaux.asserteq(connect_count, 2, "Test 18.6: Should create exactly 2 connections")
 
 	testaux.success("Test 18: Double-check correctly detects closed flag")
+end)
+
+-- Test 19: Write failure invalidates connection and wakes pending callers
+testaux.case("Test 19: Write failure invalidates connection and wakes pending callers", function()
+	local received = channel.new()
+	local hang = false
+	fake_server:set_handler(function(cmd, args)
+		if cmd == "PING" then
+			return "+PONG\r\n"
+		elseif cmd == "GET" and hang then
+			received:push(args[2])
+			return nil
+		end
+		return "+OK\r\n"
+	end)
+
+	-- 19.1: Command write failure while idle
+	local db = redis.new { addr = "127.0.0.1:16379" }
+	local ok, val = db:ping()
+	testaux.asserteq(ok, true, "Test 19.1: initial PING succeeds")
+	testaux.asserteq(val, "PONG", "Test 19.1: initial PING value")
+	db.session.sock:close()
+	ok, val = db:get("k1")
+	testaux.asserteq(ok, false, "Test 19.1: command write failure returns false")
+	testaux.asserteq(type(val), "string", "Test 19.1: command write failure returns error")
+	ok, val = db:ping()
+	testaux.asserteq(ok, true, "Test 19.1: reconnects after command write failure")
+	testaux.asserteq(val, "PONG", "Test 19.1: reconnect PING value")
+
+	-- 19.2: Pipeline write failure while idle
+	db.session.sock:close()
+	local res, err = db:pipeline({{"PING"}})
+	testaux.asserteq(res, nil, "Test 19.2: pipeline write failure returns nil")
+	testaux.asserteq(type(err), "string", "Test 19.2: pipeline write failure returns error")
+	ok, val = db:ping()
+	testaux.asserteq(ok, true, "Test 19.2: reconnects after pipeline write failure")
+	testaux.asserteq(val, "PONG", "Test 19.2: reconnect PING value")
+
+	-- 19.3: Command and pipeline write failures while reader and waiter are active
+	for _, use_pipeline in ipairs({false, true}) do
+		hang = true
+		local wg = waitgroup.new()
+		local r1_ok, r1_err, r2_ok, r2_err
+		wg:fork(function()
+			r1_ok, r1_err = db:get("active")
+		end)
+		testaux.asserteq(testaux.await(received, "active GET received"), "active", "Test 19.3: active GET received")
+		wg:fork(function()
+			r2_ok, r2_err = db:get("queued")
+		end)
+		testaux.asserteq(testaux.await(received, "queued GET received"), "queued", "Test 19.3: queued GET received")
+
+		db.session.sock:close()
+		if use_pipeline then
+			local pres, perr = db:pipeline({{"GET", "fail"}})
+			testaux.asserteq(pres, nil, "Test 19.3: failing pipeline write returns nil")
+			testaux.asserteq(type(perr), "string", "Test 19.3: failing pipeline write returns error")
+		else
+			local cok, cerr = db:get("fail")
+			testaux.asserteq(cok, false, "Test 19.3: failing command write returns false")
+			testaux.asserteq(type(cerr), "string", "Test 19.3: failing command write returns error")
+		end
+
+		wg:wait()
+		testaux.asserteq(r1_ok, false, "Test 19.3: active reader fails on write error")
+		testaux.asserteq(type(r1_err), "string", "Test 19.3: active reader gets error")
+		testaux.asserteq(r2_ok, false, "Test 19.3: queued waiter fails on write error")
+		testaux.asserteq(type(r2_err), "string", "Test 19.3: queued waiter gets error")
+
+		hang = false
+		ok, val = db:ping()
+		testaux.asserteq(ok, true, "Test 19.3: client reconnects cleanly")
+		testaux.asserteq(val, "PONG", "Test 19.3: reconnected PING value")
+	end
+
+	db:close()
+	testaux.success("Test 19: Write failure invalidates connection and wakes pending callers passed")
+end)
+
+-- Test 20: Close or write failure during reader handoff
+testaux.case("Test 20: Close or write failure during reader handoff", function()
+	for _, do_close in ipairs({false, true}) do
+		local received = channel.new()
+		local peer
+		fake_server:set_handler(function(cmd, args, _, client)
+			if cmd == "PING" then
+				return "+PONG\r\n"
+			elseif cmd == "GET" then
+				peer = client
+				received:push(args[2])
+				return nil
+			end
+			return "+OK\r\n"
+		end)
+
+		local db = redis.new { addr = "127.0.0.1:16379" }
+		local ok, val = db:ping()
+		testaux.asserteq(ok, true, "Test 20: initial PING succeeds")
+		testaux.asserteq(val, "PONG", "Test 20: initial PING value")
+
+		local wg = waitgroup.new()
+		local r1_ok, r1_val, r2_ok, r2_err, r3_ok, r3_val
+		wg:fork(function()
+			r1_ok, r1_val = db:get("first")
+			-- At this point wakeup_next_reader has queued co2, before co2 resumes.
+			if do_close then
+				db:close()
+			else
+				db.session.sock:close()
+				local wok = db:get("trigger")
+				testaux.asserteq(wok, false, "Test 20: trigger write fails")
+				r3_ok, r3_val = db:ping()
+			end
+		end)
+		testaux.asserteq(testaux.await(received, "first GET received"), "first", "Test 20: first GET received")
+
+		wg:fork(function()
+			r2_ok, r2_err = db:get("second")
+		end)
+		testaux.asserteq(testaux.await(received, "second GET received"), "second", "Test 20: second GET received")
+
+		assert(peer:write("+FIRST\r\n"))
+		wg:wait()
+
+		testaux.asserteq(r1_ok, true, "Test 20: first GET succeeds")
+		testaux.asserteq(r1_val, "FIRST", "Test 20: first GET value")
+		testaux.asserteq(r2_ok, false, "Test 20: handed-off waiter fails cleanly")
+		testaux.asserteq(r2_err, ECLOSED, "Test 20: handed-off waiter gets ECLOSED")
+		if not do_close then
+			testaux.asserteq(r3_ok, true, "Test 20: new session after handoff failure succeeds")
+			testaux.asserteq(r3_val, "PONG", "Test 20: new session PING value")
+			db:close()
+		end
+	end
+	testaux.success("Test 20: Close or write failure during reader handoff passed")
+end)
+
+-- Test 21: Close during connection setup (tcp.connect, AUTH, SELECT)
+testaux.case("Test 21: Close during connection setup", function()
+	-- 21.1: Close during AUTH and SELECT handshakes
+	for _, stage in ipairs({"AUTH", "SELECT"}) do
+		local entered = channel.new()
+		local connections = 0
+		fake_server:set_handler(function(cmd, _, count)
+			if count == 1 then
+				connections = connections + 1
+			end
+			if cmd == stage then
+				entered:push(true)
+				return nil
+			elseif cmd == "AUTH" or cmd == "SELECT" then
+				return "+OK\r\n"
+			end
+			return "+PONG\r\n"
+		end)
+
+		local db = redis.new {
+			addr = "127.0.0.1:16379",
+			auth = stage == "AUTH" and "secret" or nil,
+			db = stage == "SELECT" and 3 or nil,
+		}
+		local wg = waitgroup.new()
+		local ok1, err1, ok2, err2
+		wg:fork(function()
+			ok1, err1 = db:ping()
+		end)
+		testaux.await(entered, stage .. " handshake entered")
+		wg:fork(function()
+			ok2, err2 = db:ping()
+		end)
+		db:close()
+		wg:wait()
+
+		testaux.asserteq(ok1, false, "Test 21.1: " .. stage .. " caller fails on close")
+		testaux.asserteq(err1, ECLOSED, "Test 21.1: " .. stage .. " caller gets ECLOSED")
+		testaux.asserteq(ok2, false, "Test 21.1: queued caller fails on close")
+		testaux.asserteq(err2, ECLOSED, "Test 21.1: queued caller gets ECLOSED")
+
+		local ok3, err3 = db:ping()
+		testaux.asserteq(ok3, false, "Test 21.1: closed client stays closed after " .. stage)
+		testaux.asserteq(err3, ECLOSED, "Test 21.1: closed client returns ECLOSED")
+		testaux.asserteq(connections, 1, "Test 21.1: no reconnect after close during " .. stage)
+	end
+
+	-- 21.2: Close while tcp.connect is in flight
+	local accepted = channel.new()
+	local peer_eof = channel.new()
+	local listener, lerr = tcp.listen {
+		addr = "127.0.0.1:16380",
+		accept = function(conn)
+			accepted:push(true)
+			conn:read(1)
+			conn:close()
+			peer_eof:push(true)
+		end,
+	}
+	assert(listener, lerr)
+	local entered = channel.new()
+	local release = channel.new()
+	local created_sock
+	local orig_connect = tcp.connect
+	tcp.connect = function(addr, ...)
+		local sock, err = orig_connect(addr, ...)
+		if addr == "127.0.0.1:16380" then
+			created_sock = sock
+			entered:push(true)
+			testaux.await(release, "release tcp.connect")
+		end
+		return sock, err
+	end
+
+	local db = redis.new { addr = "127.0.0.1:16380" }
+	local wg = waitgroup.new()
+	local ok1, err1
+	local ok_run, run_err = silly.pcall(function()
+		wg:fork(function()
+			ok1, err1 = db:ping()
+		end)
+		testaux.await(entered, "tcp.connect entered")
+		testaux.await(accepted, "peer accepted")
+		db:close()
+		release:push(true)
+		wg:wait()
+		testaux.await(peer_eof, "peer observed close")
+	end)
+	tcp.connect = orig_connect
+	listener:close()
+	assert(ok_run, run_err)
+
+	testaux.asserteq(ok1, false, "Test 21.2: caller fails when closed during tcp.connect")
+	testaux.asserteq(err1, ECLOSED, "Test 21.2: caller gets ECLOSED")
+	testaux.asserteq(created_sock.fd, nil, "Test 21.2: late connected socket is closed")
+	local ok2, err2 = db:ping()
+	testaux.asserteq(ok2, false, "Test 21.2: closed client stays closed")
+	testaux.asserteq(err2, ECLOSED, "Test 21.2: closed client returns ECLOSED")
+
+	testaux.success("Test 21: Close during connection setup passed")
+end)
+
+-- Test 22: Unexpected response header or length fails cleanly and wakes waiters
+testaux.case("Test 22: Unexpected response header or length fails cleanly", function()
+	local bad_replies = {
+		{"unsupported header", "%1\r\n"},
+		{"invalid bulk length", "$abc\r\n"},
+		{"invalid array length", "*abc\r\n"},
+	}
+	for _, item in ipairs(bad_replies) do
+		local label, payload = item[1], item[2]
+		local received = channel.new()
+		local peer
+		fake_server:set_handler(function(cmd, args, _, client)
+			if cmd == "PING" then
+				return "+PONG\r\n"
+			elseif cmd == "GET" then
+				peer = client
+				received:push(args[2])
+				return nil
+			end
+			return "+OK\r\n"
+		end)
+
+		local db = redis.new { addr = "127.0.0.1:16379" }
+		local ok, val = db:ping()
+		testaux.asserteq(ok, true, "Test 22: initial PING succeeds for " .. label)
+
+		local wg = waitgroup.new()
+		local r1_ok, r1_err, r2_ok, r2_err
+		wg:fork(function()
+			r1_ok, r1_err = db:get("first")
+		end)
+		testaux.asserteq(testaux.await(received, "first GET received"), "first", "Test 22: first GET received")
+		wg:fork(function()
+			r2_ok, r2_err = db:get("second")
+		end)
+		testaux.asserteq(testaux.await(received, "second GET received"), "second", "Test 22: second GET received")
+
+		assert(peer:write(payload))
+		wg:wait()
+
+		testaux.asserteq(r1_ok, false, "Test 22: active reader fails on " .. label)
+		testaux.asserteq(type(r1_err), "string", "Test 22: active reader gets error on " .. label)
+		testaux.asserteq(r2_ok, false, "Test 22: queued waiter wakes and fails on " .. label)
+		testaux.asserteq(type(r2_err), "string", "Test 22: queued waiter gets error on " .. label)
+
+		ok, val = db:ping()
+		testaux.asserteq(ok, true, "Test 22: reconnects after " .. label)
+		testaux.asserteq(val, "PONG", "Test 22: reconnected PING value")
+		db:close()
+	end
+	testaux.success("Test 22: Unexpected response header or length fails cleanly passed")
+end)
+
+-- Test 23: Empty pipeline
+testaux.case("Test 23: Empty pipeline", function()
+	local connections = 0
+	fake_server:set_handler(function()
+		connections = connections + 1
+		return "+OK\r\n"
+	end)
+
+	local db = redis.new { addr = "127.0.0.1:16379" }
+	local res, err = db:pipeline({})
+	testaux.asserteq(type(res), "table", "Test 23.1: empty pipeline returns table")
+	testaux.asserteq(#res, 0, "Test 23.2: empty pipeline returns empty table")
+	testaux.asserteq(err, nil, "Test 23.3: empty pipeline returns nil err")
+	testaux.asserteq(connections, 0, "Test 23.4: empty pipeline does not connect")
+
+	db:close()
+	res, err = db:pipeline({})
+	testaux.asserteq(res, nil, "Test 23.5: empty pipeline on closed client fails")
+	testaux.asserteq(err, ECLOSED, "Test 23.6: empty pipeline on closed client returns ECLOSED")
+	testaux.success("Test 23: Empty pipeline passed")
 end)
 
 -- Cleanup: Stop the fake server
