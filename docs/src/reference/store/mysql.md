@@ -70,9 +70,10 @@ local mysql = require "silly.store.mysql"
     - `max_idle_time`: `integer|nil` (可选) - 连接最大空闲时间（秒），0 表示不限制（默认 0）
     - `max_lifetime`: `integer|nil` (可选) - 连接最大生命周期（秒），0 表示不限制（默认 0）
     - `max_packet_size`: `integer|nil` (可选) - 单个接收逻辑包的字节上限，按所有分片的有效载荷合计（默认 1 MiB）。超限时驱动返回错误并丢弃连接。
+    - `max_stmts`: `integer|nil` (可选) - 每个连接缓存的预处理语句上限（默认 128）。设为 0 可禁用缓存。缓存已满时，驱动先关闭最早缓存的语句，再准备新语句。
 - **返回值**:
   - 成功: `pool` - MySQL 连接池对象
-  - 失败: 从不失败（连接在首次查询时建立）
+  - 如果指定了 `max_stmts`，其值必须是非负整数，否则会抛出错误。连接按需建立。
 - **示例**:
 
 ```lua validate

@@ -70,9 +70,10 @@ Creates a new MySQL connection pool.
     - `max_idle_time`: `integer|nil` (optional) - Maximum idle time for connections (seconds), 0 means unlimited (default 0)
     - `max_lifetime`: `integer|nil` (optional) - Maximum connection lifetime (seconds), 0 means unlimited (default 0)
     - `max_packet_size`: `integer|nil` (optional) - Maximum incoming logical packet size in bytes, including all fragments (default 1 MiB). The driver returns an error and discards the connection if the limit is exceeded.
+    - `max_stmts`: `integer|nil` (optional) - Maximum cached prepared statements per connection (default 128). Set to 0 to disable caching. When the cache is full, the driver closes the oldest statement before preparing a new one.
 - **Returns**:
   - Success: `pool` - MySQL connection pool object
-  - Failure: Never fails (connection established on first query)
+  - Connections are established on demand. If supplied, `max_stmts` must be an integer greater than or equal to zero. Invalid values raise an error.
 - **Example**:
 
 ```lua validate

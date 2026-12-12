@@ -11,6 +11,7 @@
 - `client.close()` to gracefully shut down pooled connections.
 
 ### Changed
+- MySQL caches up to 128 prepared statements per connection by default. Set `max_stmts` to change the limit or 0 to disable caching.
 - MySQL applies `connect_timeout` to TCP setup and enforces `max_packet_size` on incoming logical packets (1 MiB by default).
 - Remove `silly.tls.ctx.free()` and let Lua garbage collection release TLS contexts.
 - TLS writes read fragment arrays directly, bypassing `__len` and `__index`.

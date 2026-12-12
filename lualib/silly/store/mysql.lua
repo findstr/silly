@@ -39,12 +39,8 @@ local pmt
 local smt
 
 --- @class stmt
---- @field prepare_id number
---- @field warning_count number
---- @field param_count number
---- @field field_count number
---- @field params column_def[]
---- @field fields column_def[]
+--- @field prepare_id integer
+--- @field param_count integer
 
 --- @class conn
 --- @field pool pool
@@ -60,6 +56,8 @@ local smt
 --- @field server_collation number		#server collation
 --- @field server_status number			#server status
 --- @field stmt_cache table<string, stmt>	#statement cache
+--- @field stmt_order string[]
+--- @field stmt_next integer
 --- @field is_broken boolean			#connection is broken
 --- @field is_autocommit boolean		#connection is autocommit
 
@@ -71,6 +69,7 @@ local smt
 --- @field password string
 --- @field charset string
 --- @field max_packet_size integer
+--- @field max_stmts integer
 --- @field max_open_conns number
 --- @field max_idle_conns number
 --- @field max_idle_time number #milliseconds
@@ -104,6 +103,7 @@ local smt
 --- @field database string? #default ""
 --- @field charset string? #default _default
 --- @field max_packet_size integer? #maximum incoming logical packet in bytes, default 1024 * 1024
+--- @field max_stmts integer? #per connection, default 128, 0 disables caching
 --- @field compact_arrays boolean? #default false
 
 --- @class eof_packet {
@@ -810,7 +810,7 @@ local function _mysql_login(conn)
 end
 
 --- @param conn conn
---- @param array column_def[]
+--- @param array column_def[]? #only retain columns for the current result set
 --- @param count integer
 --- @return boolean, err_packet? error
 local function recv_col_def_packet(conn, array, count)
@@ -837,7 +837,9 @@ local function recv_col_def_packet(conn, array, count)
 		if not col then
 			return false, protocol_error(conn, perr)
 		end
-		array[i] = col
+		if array then
+			array[i] = col
+		end
 	end
 end
 
@@ -868,29 +870,22 @@ local function prepare(conn, sql)
 	if #data < 12 then
 		return nil, protocol_error(conn, "truncated prepare ok packet")
 	end
-	local prepare_id, field_count, param_count, warning_count = strunpack("<I4I2I2xI2", data, 2)
-	local fields = {}
-	local params = {}
+	local prepare_id, field_count, param_count = strunpack("<I4I2I2", data, 2)
 	if param_count > 0 then
-		ok, err = recv_col_def_packet(conn, params, param_count)
+		ok, err = recv_col_def_packet(conn, nil, param_count)
 		if not ok then
 			return nil, err
 		end
 	end
 	if field_count > 0 then
-		ok, err = recv_col_def_packet(conn, fields, field_count)
+		ok, err = recv_col_def_packet(conn, nil, field_count)
 		if not ok then
 			return nil, err
 		end
 	end
 	return {
-		type = "STMT",
 		prepare_id = prepare_id,
-		field_count = field_count or 0,
-		param_count = param_count or 0,
-		warning_count = warning_count or 0,
-		params = params,
-		fields = fields
+		param_count = param_count,
 	}, nil
 end
 
@@ -924,23 +919,20 @@ local conn_begin = command(begin_packet)
 local conn_commit = command(commit_packet, true)
 local conn_rollback = command(rollback_packet, true)
 
---- @param conn conn
---- @param sql string
---- @vararg any
---- @return ok_packet|row[]|nil result, err_packet? error
-local function conn_query(conn, sql, ...)
-	local cache = conn.stmt_cache
-	local stmt = cache[sql]
-	if not stmt then
-		local err
-		stmt, err = prepare(conn, sql)
-		if not stmt then
-			return nil, err
-		end
-		cache[sql] = stmt
+local function close_stmt(conn, stmt)
+	local packet = strpack("<I3Bc1I4", 5, 0, COM_STMT_CLOSE, stmt.prepare_id)
+	local ok, err = tcp_write(conn.fd, packet)
+	if not ok then
+		return false, protocol_error(conn, "failed to close statement: " .. err)
 	end
+	return true, nil
+end
+
+--- @param conn conn
+--- @param stmt_packet string
+--- @return ok_packet|row[]|nil result, err_packet? error
+local function execute(conn, stmt_packet)
 	conn.packet_no = -1
-	local stmt_packet = compose_stmt_execute(stmt.prepare_id, stmt.param_count, CURSOR_TYPE_NO_CURSOR, ...)
 	local querypacket = compose_packet(conn, stmt_packet)
 	local ok, werr = tcp_write(conn.fd, querypacket)
 	if not ok then
@@ -1006,6 +998,53 @@ local function conn_query(conn, sql, ...)
 			return rows or result, nil
 		end
 	end
+end
+
+--- @param conn conn
+--- @param sql string
+--- @vararg any
+--- @return ok_packet|row[]|nil result, err_packet? error
+local function conn_query(conn, sql, ...)
+	local cache = conn.stmt_cache
+	local stmt = cache[sql]
+	local limit = conn.pool.max_stmts
+	if not stmt then
+		local order, slot = conn.stmt_order, conn.stmt_next
+		local old = order[slot]
+		if old then
+			-- Free the server slot before PREPARE. A failed prepare leaves it vacant.
+			local ok, err = close_stmt(conn, cache[old])
+			if not ok then
+				return nil, err
+			end
+			cache[old] = nil
+			order[slot] = nil
+		end
+		local err
+		stmt, err = prepare(conn, sql)
+		if not stmt then
+			return nil, err
+		end
+		if limit > 0 then
+			cache[sql] = stmt
+			order[slot] = sql
+			conn.stmt_next = slot % limit + 1
+		else
+			-- If argument encoding raises, the uncached statement would be lost.
+			conn.is_broken = true
+		end
+	end
+	local packet = compose_stmt_execute(stmt.prepare_id, stmt.param_count, CURSOR_TYPE_NO_CURSOR, ...)
+	if limit > 0 then
+		return execute(conn, packet)
+	end
+	conn.is_broken = false
+	local result, err = execute(conn, packet)
+	if not conn.is_broken then
+		-- A failed close retires the session without changing the result.
+		close_stmt(conn, stmt)
+	end
+	return result, err
 end
 
 local function wake_waiter(pool)
@@ -1112,6 +1151,8 @@ local function conn_new(pool)
 		created_at = now,
 		returned_at = now,
 		stmt_cache = {},
+		stmt_order = {},
+		stmt_next = 1,
 		is_broken = true,
 		connection_id = 0,
 		auth_plugin_name = "",
@@ -1193,6 +1234,11 @@ end
 --- @param opts open_opts
 --- @return pool
 local function pool_open(opts)
+	local max_stmts = opts.max_stmts
+	if max_stmts == nil then
+		max_stmts = 128
+	end
+	assert(math.type(max_stmts) == "integer" and max_stmts >= 0, "max_stmts must be a non-negative integer")
 	local pool = setmetatable({
 		addr = opts.addr or "127.0.0.1:3306",
 		connect_opts = opts.connect_timeout and {timeout = opts.connect_timeout},
@@ -1201,6 +1247,7 @@ local function pool_open(opts)
 		password = opts.password or "",
 		charset = strchar(CHARSET_MAP[opts.charset or "_default"]),
 		max_packet_size = opts.max_packet_size or (1024 * 1024), -- default 1 MB
+		max_stmts = max_stmts,
 		max_open_conns = opts.max_open_conns or 0,
 		max_idle_conns = opts.max_idle_conns or 0,
 		max_idle_time = (opts.max_idle_time or 0) * 1000,
