@@ -45,6 +45,15 @@ local list = require "silly.adt.list"
 
 在头部插入 `v`，约束与 `pushback` 相同。
 
+### list:moveback(v)
+
+将 `v` 移到链表尾部，时间复杂度为 O(1)，其他元素的相对顺序保持不变。若 `v` 已在尾部，链表保持不变。
+成功时无返回值。若 `v` 不在链表中，返回 `nil, "Removed"`。
+
+### list:movefront(v)
+
+将 `v` 移到链表头部，时间复杂度为 O(1)。若 `v` 已在头部，链表保持不变。返回值与 `moveback` 相同。
+
 ### list:popfront()
 
 弹出并返回头元素；list 为空时返回 `nil`。
@@ -55,7 +64,7 @@ local list = require "silly.adt.list"
 
 ### list:remove(v)
 
-O(1) 删除值 `v`。若 `v` 不在 list 中，返回 `nil, "removed"`。
+O(1) 删除值 `v`。若 `v` 不在 list 中，返回 `nil, "Removed"`。
 
 ### list:front()
 
@@ -91,16 +100,20 @@ local function new_lru(capacity)
 
     function self:get(k)
         local v = self.values[k]
-        if v == nil then return nil end
-        self.keys:remove(k)
-        self.keys:pushback(k)  -- 标记为最近使用
+        if v == nil then
+            return nil
+        end
+        self.keys:moveback(k)
         return v
     end
 
     function self:set(k, v)
         if self.values[k] ~= nil then
-            self.keys:remove(k)
-        elseif self.keys:size() >= self.capacity then
+            self.keys:moveback(k)
+            self.values[k] = v
+            return
+        end
+        if self.keys:size() >= self.capacity then
             local oldest = self.keys:popfront()
             self.values[oldest] = nil
         end
@@ -112,7 +125,9 @@ local function new_lru(capacity)
 end
 
 local cache = new_lru(3)
-cache:set("a", 1); cache:set("b", 2); cache:set("c", 3)
+cache:set("a", 1)
+cache:set("b", 2)
+cache:set("c", 3)
 cache:get("a")                 -- "a" 变最新
 cache:set("d", 4)              -- 淘汰 "b"（最久未用）
 ```

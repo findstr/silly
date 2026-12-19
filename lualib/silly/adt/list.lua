@@ -9,6 +9,7 @@ local M = {}
 local mt = { __index = M }
 
 local pairs = pairs
+local rawequal = rawequal
 
 function M.new()
 	---@type silly.adt.list
@@ -35,7 +36,7 @@ function M:pushback(v)
 		error("value duplicated")
 	end
 	local tail = self.tail
-	if not tail then
+	if tail == nil then
 		self.head, self.tail = v, v
 	else
 		self.prev[v] = tail
@@ -57,7 +58,7 @@ function M:pushfront(v)
 		error("value duplicated")
 	end
 	local head = self.head
-	if not head then
+	if head == nil then
 		self.head, self.tail = v, v
 	else
 		self.next[v] = head
@@ -68,27 +69,71 @@ function M:pushfront(v)
 	self.count = self.count + 1
 end
 
+-- Join the neighbors of v. The caller updates the links of v.
 ---@param self silly.adt.list
+---@param v any
+local function unlink(self, v)
+	local prev, next = self.prev, self.next
+	local p, n = prev[v], next[v]
+	if p == nil then
+		self.head = n
+	else
+		next[p] = n
+	end
+	if n == nil then
+		self.tail = p
+	else
+		prev[n] = p
+	end
+	return prev, next
+end
+
+---@param self silly.adt.list
+---@param v any
+---@return nil, string? err
+function M:moveback(v)
+	if not self.present[v] then
+		return nil, "Removed"
+	end
+	local tail = self.tail
+	if rawequal(tail, v) then
+		return
+	end
+	local prev, next = unlink(self, v)
+	next[tail] = v
+	prev[v] = tail
+	next[v] = nil
+	self.tail = v
+end
+
+---@param self silly.adt.list
+---@param v any
+---@return nil, string? err
+function M:movefront(v)
+	if not self.present[v] then
+		return nil, "Removed"
+	end
+	local head = self.head
+	if rawequal(head, v) then
+		return
+	end
+	local prev, next = unlink(self, v)
+	prev[head] = v
+	next[v] = head
+	prev[v] = nil
+	self.head = v
+end
+
+---@param self silly.adt.list
+---@param v any
+---@return nil, string? err
 local function remove(self, v)
 	local present = self.present
 	if not present[v] then
 		return nil, "Removed"
 	end
-	local prev = self.prev
-	local next = self.next
-	local p, n = prev[v], next[v]
-	if p then
-		prev[v] = nil
-		next[p] = n
-	else
-		self.head = n
-	end
-	if n then
-		next[v] = nil
-		prev[n] = p
-	else
-		self.tail = p
-	end
+	local prev, next = unlink(self, v)
+	prev[v], next[v] = nil, nil
 	self.count = self.count - 1
 	present[v] = nil
 end
@@ -98,7 +143,7 @@ M.remove = remove
 ---@param self silly.adt.list
 function M:popfront()
 	local head = self.head
-	if head then
+	if head ~= nil then
 		remove(self, head)
 	end
 	return head
@@ -107,7 +152,7 @@ end
 ---@param self silly.adt.list
 function M:popback()
 	local tail = self.tail
-	if tail then
+	if tail ~= nil then
 		remove(self, tail)
 	end
 	return tail
@@ -150,7 +195,7 @@ end
 ---@param list silly.adt.list
 ---@param val any
 local function value_iter(list, val)
-	if not val then
+	if val == nil then
 		return list.head
 	end
 	return list.next[val]
