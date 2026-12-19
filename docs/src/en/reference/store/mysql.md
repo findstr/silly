@@ -66,14 +66,15 @@ Creates a new MySQL connection pool.
 - **Parameters**:
   - `opts`: `table` - Connection pool configuration table
     - `addr`: `string` - Database address in format `"host:port"` (default `"127.0.0.1:3306"`)
+    - `connect_timeout`: `integer|nil` (optional) - TCP connection timeout in milliseconds. Unset by default.
     - `user`: `string` - Username
     - `password`: `string` - Password
     - `database`: `string|nil` (optional) - Database name (default empty)
     - `charset`: `string|nil` (optional) - Character set (default `"_default"`, recommend `"utf8mb4"`)
     - `max_open_conns`: `integer|nil` (optional) - Maximum open connections, 0 means unlimited (default 0)
     - `max_idle_conns`: `integer|nil` (optional) - Maximum idle connections (default 0)
-    - `max_idle_time`: `integer|nil` (optional) - Maximum idle time for connections (seconds), 0 means unlimited (default 0)
-    - `max_lifetime`: `integer|nil` (optional) - Maximum connection lifetime (seconds), 0 means unlimited (default 0)
+    - `max_idle_time`: `integer|nil` (optional) - Maximum idle time for connections (milliseconds), 0 means unlimited (default 0)
+    - `max_lifetime`: `integer|nil` (optional) - Maximum connection lifetime (milliseconds), 0 means unlimited (default 0)
     - `max_packet_size`: `integer|nil` (optional) - Maximum incoming logical packet size in bytes, summed across fragment payloads (default 64 MiB). For query results, the limit applies to each encoded row. The entire result set can be larger. The driver returns an error and discards the connection if the limit is exceeded.
 - **Returns**:
   - Success: `pool` - MySQL connection pool object
@@ -94,8 +95,8 @@ task.fork(function()
         charset = "utf8mb4",
         max_open_conns = 10,
         max_idle_conns = 5,
-        max_idle_time = 60,
-        max_lifetime = 3600,
+        max_idle_time = 60000,
+        max_lifetime = 3600000,
     }
 
     local ok, err = pool:ping()
@@ -757,9 +758,9 @@ task.fork(function()
         -- Keep 5 idle connections for fast response
         max_idle_conns = 5,
         -- Close idle connections after 10 minutes
-        max_idle_time = 600,
+        max_idle_time = 600000,
         -- Connections last at most 1 hour
-        max_lifetime = 3600,
+        max_lifetime = 3600000,
         -- Limit incoming logical packets to 64 MiB
         max_packet_size = 64 * 1024 * 1024,
     }
@@ -1412,8 +1413,8 @@ local db_low = mysql.open {
     password = "root",
     max_open_conns = 5,
     max_idle_conns = 2,
-    max_idle_time = 300,  -- 5 minutes
-    max_lifetime = 1800,  -- 30 minutes
+    max_idle_time = 300000, -- 5 minutes
+    max_lifetime = 1800000, -- 30 minutes
 }
 
 -- Medium load application (e.g., small API service)
@@ -1423,8 +1424,8 @@ local db_medium = mysql.open {
     password = "root",
     max_open_conns = 20,
     max_idle_conns = 5,
-    max_idle_time = 600,   -- 10 minutes
-    max_lifetime = 3600,   -- 1 hour
+    max_idle_time = 600000, -- 10 minutes
+    max_lifetime = 3600000, -- 1 hour
 }
 
 -- High load application (e.g., large web service)
@@ -1434,8 +1435,8 @@ local db_high = mysql.open {
     password = "root",
     max_open_conns = 100,
     max_idle_conns = 20,
-    max_idle_time = 300,   -- 5 minutes (quick release)
-    max_lifetime = 3600,   -- 1 hour
+    max_idle_time = 300000, -- 5 minutes (quick release)
+    max_lifetime = 3600000, -- 1 hour
 }
 
 local task = require "silly.task"
