@@ -1,6 +1,7 @@
 --- @meta silly.crypto.pkey
 
 ---@class silly.crypto.pkey
+---@field RSA_PKCS1_OAEP integer
 local M = {}
 
 ---Sign data with private key
