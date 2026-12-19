@@ -11,7 +11,13 @@ tag:
 
 # silly.store.mysql
 
-The `silly.store.mysql` module provides a high-performance asynchronous MySQL/MariaDB client based on connection pooling. It uses prepared statements to improve performance and security, supports transactional operations, and is fully compatible with MySQL 5.x/8.x and MariaDB.
+`silly.store.mysql` is an asynchronous client for MySQL 5.x/8.x and MariaDB.
+It supports connection pooling, prepared statements and transactions.
+
+The driver uses the plugin named in the server handshake or authentication switch request.
+It supports `mysql_native_password`, `caching_sha2_password` and `sha256_password`.
+If the server does not advertise plugin negotiation, the driver uses `mysql_native_password`.
+Login fails if the server requests an unsupported plugin.
 
 ## Module Import
 

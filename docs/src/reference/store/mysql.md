@@ -11,7 +11,10 @@ tag:
 
 # silly.store.mysql
 
-`silly.store.mysql` 模块提供了一个高性能的异步 MySQL/MariaDB 客户端，基于连接池实现。它使用预处理语句提升性能和安全性,支持事务操作,并完全兼容 MySQL 5.x/8.x 和 MariaDB。
+`silly.store.mysql` 是面向 MySQL 5.x/8.x 和 MariaDB 的异步客户端，支持连接池、预处理语句和事务。
+
+登录时，驱动根据服务端握手或认证切换请求选择 `mysql_native_password`、`caching_sha2_password` 或 `sha256_password`。
+服务端未声明插件协商能力时，驱动使用 `mysql_native_password`。服务端指定其他插件时，登录会返回错误。
 
 ## 模块导入
 

@@ -1564,10 +1564,22 @@ end)
 
 do
 	local tcp = require "silly.net.tcp"
+	local hash = require "silly.crypto.hash"
+	local pkey = require "silly.crypto.pkey"
 	local MAX_PAYLOAD = 0xffffff
 	local OK_PACKET = "\0\0\0\2\0\0\0"
 	local EOF_PACKET = "\xfe\0\0\2\0"
 	local SCRAMBLE = "abcdefghijklmnopqrst"
+	local PUBLIC_KEY = [[-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApmUl+7J8zeWdOH6aiNwR
+SOcFePTxuAyYsAEewVtBCAEvLVGxQtrsVvd6UosEd0aO/Qz3hvV32wYzI0ZzjGGf
+y0lCCx9YB05SyYY+KpDwe/osMf4RtBS/jN1dVX7TiRQ3KsngMFSXp2aC6IpI5ngF
+0PS/o2qbwkU19FCELE6G5WnAfniUaf7XEwrhAkMAczJovqOu4BAhBColr7cQK7CQ
+K6VNEhQBzM/N/hGmIniPbC7kTjqyohWoLGPT+xQAe8WB39zbIHl+xEDoGAYaaI8I
+7TlcQWwCOIxdm+w67CQmC/FyGTX5fPoK96drushzwvAKphQrpQwT5MxTDvoE9xgb
+hQIDAQAB
+-----END PUBLIC KEY-----
+]]
 	local function openpool(opts, driver)
 		opts = opts or {}
 		opts.addr = opts.addr or "127.0.0.1:3306"
@@ -1626,6 +1638,16 @@ do
 	local function login(sock)
 		greeting(sock)
 		sendmessage(sock, OK_PACKET, 2)
+	end
+	local function checkpassword(sock, challenge)
+		local encrypted = readmessage(sock)
+		local private_key = assert(pkey.new(testaux.KEY_A))
+		local scrambled = assert(private_key:decrypt(encrypted, pkey.RSA_PKCS1_OAEP, "sha1"))
+		local password = {}
+		for i = 1, #scrambled do
+			password[i] = string.char(scrambled:byte(i) ~ challenge:byte((i - 1) % #challenge + 1))
+		end
+		assert(table.concat(password) == "root\0", "RSA password uses the active challenge")
 	end
 	local function column(name, typ)
 		return "\3def\0\0\0" .. string.char(#name) .. name .. "\0\12" ..
@@ -1693,6 +1715,50 @@ do
 		end
 		assert(ok, err)
 	end
+
+	testaux.case("Test 50: Native authentication without lenenc capability", function()
+		withpeer(33150, nil, function(sock)
+			local response = greeting(sock, 0x00088201)
+			local user, token, database, plugin = string.unpack("<zs1zz", response, 33)
+			local sha = hash.new("sha1")
+			local stage1 = hash.digest(sha, "root")
+			local stage3 = hash.digest(sha, SCRAMBLE .. hash.digest(sha, stage1))
+			local expected = {}
+			for i = 1, #stage1 do
+				expected[i] = string.char(stage1:byte(i) ~ stage3:byte(i))
+			end
+			assert(user == "root" and database == "" and plugin == "mysql_native_password",
+				"native plugin name in handshake response")
+			assert(token == table.concat(expected), "native token uses complete scramble")
+			sendmessage(sock, OK_PACKET, 2)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local ok, err = pool:ping()
+			assert(ok, err and err.message)
+		end)
+	end)
+
+	testaux.case("Test 51: Full authentication uses the auth-switch challenge", function()
+		local challenge = "ABCDEFGHIJKLMNOPQRST"
+		withpeer(33151, nil, function(sock)
+			greeting(sock)
+			sendmessage(sock, "\xfecaching_sha2_password\0" .. challenge .. "\0", 2)
+			local token, seq = readmessage(sock)
+			assert(#token == 32 and seq == 3, "caching_sha2 token")
+			sendmessage(sock, "\1\4", 4)
+			local request = readmessage(sock)
+			assert(request == "\2", "public key requested")
+			sendmessage(sock, "\1" .. PUBLIC_KEY, 6)
+			checkpassword(sock, challenge)
+			sendmessage(sock, OK_PACKET, 8)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local ok, err = pool:ping()
+			assert(ok, err and err.message)
+		end)
+	end)
 
 	testaux.case("Test 52: Query errors during row transmission terminate the result", function()
 		withpeer(33152, nil, function(sock)
@@ -1964,6 +2030,177 @@ do
 		assert_parse_error(res, err, "read_uint8 pos out of range", "Test 59.9: Non-NULL TINYINT requires a value byte")
 	end)
 
+	for i, plugin in ipairs({"mysql_native_password", "caching_sha2_password"}) do
+		testaux.case("Test 60." .. i .. ": Empty password with " .. plugin, function()
+			withpeer(33182 + i, {password = ""}, function(sock)
+				local response = greeting(sock, nil, plugin)
+				local _, token = string.unpack("<zs1", response, 33)
+				assert(token == "", "empty password has no challenge token")
+				sendmessage(sock, OK_PACKET, 2)
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end, function(pool)
+				assert(pool:ping())
+			end)
+		end)
+	end
+
+	testaux.case("Test 60.3: Fast SHA2 authentication consumes the final OK", function()
+		withpeer(33185, nil, function(sock)
+			greeting(sock, nil, "caching_sha2_password")
+			sendmessage(sock, "\1\3", 2)
+			sendmessage(sock, OK_PACKET, 3)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1053) .. "#08S01Server shutdown", 1)
+		end, function(pool)
+			local result, err = pool:ping()
+			testaux.asserteq(result, nil, "Test 60.3: PING error is not confused with login OK")
+			testaux.asserteq(err.errno, 1053, "Test 60.4: Preserve PING server error")
+		end)
+	end)
+
+	testaux.case("Test 60.4: SHA256 authentication switch completes RSA exchange", function()
+		local challenge = "ABCDEFGHIJKLMNOPQRST"
+		withpeer(33187, nil, function(sock)
+			greeting(sock)
+			sendmessage(sock, "\xfesha256_password\0" .. challenge .. "\0", 2)
+			assert(readmessage(sock) == "\1", "SHA256 public key request")
+			sendmessage(sock, PUBLIC_KEY, 4) -- Bare PEM without the AuthMoreData tag.
+			checkpassword(sock, challenge)
+			sendmessage(sock, OK_PACKET, 6)
+			for _ = 1, 2 do
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			assert(pool:ping())
+			assert(pool:ping())
+		end)
+	end)
+
+	testaux.case("Test 60.5: Early SHA256 login OK leaves a usable session", function()
+		withpeer(33192, nil, function(sock)
+			greeting(sock)
+			sendmessage(sock, "\xfesha256_password\0" .. SCRAMBLE .. "\0", 2)
+			assert(readmessage(sock) == "\1")
+			sendmessage(sock, OK_PACKET, 4)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock) == "\3ROLLBACK")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local tx<close> = assert(pool:begin())
+			local result, err = tx:rollback()
+			assert(result, err and err.message)
+		end)
+	end)
+
+	testaux.case("Test 60.6: Initial SHA256 authentication requests the public key", function()
+		withpeer(33205, nil, function(sock)
+			local response = greeting(sock, nil, "sha256_password")
+			local _, token, _, plugin = string.unpack("<zs1zz", response, 33)
+			assert(plugin == "sha256_password" and token == "\1",
+				"initial SHA256 public key request")
+			sendmessage(sock, "\1" .. PUBLIC_KEY, 2)
+			checkpassword(sock, SCRAMBLE)
+			sendmessage(sock, OK_PACKET, 4)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			assert(pool:ping())
+		end)
+	end)
+
+	testaux.case("Test 60.7: Empty SHA256 password needs no public key", function()
+		withpeer(33206, {password = ""}, function(sock)
+			local response = greeting(sock, nil, "sha256_password")
+			local _, token = string.unpack("<zs1", response, 33)
+			assert(token == "\0", "empty SHA256 password is NUL terminated")
+			sendmessage(sock, OK_PACKET, 2)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			assert(pool:ping())
+		end)
+	end)
+
+	testaux.case("Test 60.8: Preserve server errors during key exchange", function()
+		withpeer(33207, nil, function(sock)
+			greeting(sock, nil, "caching_sha2_password")
+			sendmessage(sock, "\1\4", 2)
+			assert(readmessage(sock) == "\2")
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1045) .. "#28000Access denied", 4)
+		end, function(pool)
+			local result, err = pool:ping()
+			testaux.asserteq(result, nil, "Reject failed authentication")
+			testaux.asserteq(err.errno, 1045, "Keep the server error number")
+			testaux.asserteq(pool.open_count, 0, "Release failed session")
+		end)
+	end)
+
+	testaux.case("Test 60.9: Reject unexpected authentication packets", function()
+		local switch = "\xfemysql_native_password\0" .. SCRAMBLE .. "\0"
+		local cases = {
+			{data = "\1\2", err = "unexpected caching_sha2_password data"},
+			{data = "\1\3extra", err = "unexpected caching_sha2_password data"},
+			{data = "\1\3", next = "\1\4", err = "unexpected authentication packet"},
+			{data = switch, next = "\1\4", err = "unexpected authentication packet"},
+			{data = switch, next = switch, err = "unexpected auth switch"},
+		}
+		local attempt = 0
+		withpeer(33208, nil, function(sock)
+			attempt = attempt + 1
+			local case = cases[attempt]
+			greeting(sock, nil, "caching_sha2_password")
+			local seq = sendmessage(sock, case.data, 2)
+			if case.data == switch then
+				assert(#readmessage(sock) == 20, "switched to native authentication")
+				seq = seq + 1
+			end
+			if case.next then
+				sendmessage(sock, case.next, seq)
+			end
+		end, function(pool)
+			for _, case in ipairs(cases) do
+				local result, err = pool:ping()
+				testaux.asserteq(result, nil, "Reject unexpected packet")
+				testaux.assertcontains(err.message, case.err, "Report auth error")
+				testaux.asserteq(pool.open_count, 0, "Release failed session")
+			end
+		end)
+	end)
+
+	testaux.case("Test 60.10: Send an empty response after an auth switch", function()
+		withpeer(33209, {password = ""}, function(sock)
+			greeting(sock, nil, "sha256_password")
+			sendmessage(sock, "\xfemysql_native_password\0" .. SCRAMBLE .. "\0", 2)
+			local token, seq = readmessage(sock)
+			assert(token == "" and seq == 3, "send an empty native response")
+			sendmessage(sock, OK_PACKET, 4)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			assert(pool:ping())
+		end)
+	end)
+
+	testaux.case("Test 60.11: A server without plugin negotiation uses native auth", function()
+		withpeer(33210, nil, function(sock)
+			local packet = greetingpacket(0x8201, ""):sub(1, -2)
+			sendmessage(sock, packet, 0)
+			local response = readmessage(sock)
+			local flags = string.unpack("<I4", response)
+			local _, token, _, pos = string.unpack("<zs1z", response, 33)
+			assert(flags & 0x00080000 == 0 and pos == #response + 1, "omit plugin name")
+			assert(#token == 20, "default to native authentication")
+			sendmessage(sock, OK_PACKET, 2)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			assert(pool:ping())
+		end)
+	end)
+
 	testaux.case("Test 61: Failed COMMIT still rolls back on close", function()
 		withpeer(33186, nil, function(sock)
 			login(sock)
@@ -2070,6 +2307,33 @@ do
 		end)
 	end)
 
+	testaux.case("Test 71: Login and commands require complete OK packets", function()
+		local attempt = 0
+		withpeer(33198, nil, function(sock)
+			attempt = attempt + 1
+			if attempt == 1 then
+				greeting(sock)
+				sendmessage(sock, "\0", 2)
+				return
+			end
+			login(sock)
+			if attempt == 2 then
+				assert(readmessage(sock) == "\3BEGIN")
+				sendmessage(sock, "\0", 1)
+			else
+				assert(readmessage(sock) == "\x0e")
+				sendmessage(sock, "\1" .. OK_PACKET:sub(2), 1)
+			end
+		end, function(pool)
+			for _, method in ipairs({"ping", "begin", "ping"}) do
+				local result, err = pool[method](pool)
+				testaux.asserteq(result, nil, "Test 71.1: Reject malformed OK")
+				testaux.assertcontains(err.message, "parse_ok_packet", "Test 71.2: Report OK decode error")
+				testaux.asserteq(pool.open_count, 0, "Test 71.3: Release failed session")
+			end
+		end)
+	end)
+
 	testaux.case("Test 74: Cached statements use execution metadata", function()
 		local sql = "SELECT ? AS v"
 		withpeer(33200, nil, function(sock)
@@ -2120,6 +2384,77 @@ do
 				testaux.assertcontains(err.message, case.err, "Test 75.2: Preserve decode failure")
 				testaux.asserteq(pool.open_count, 0, "Test 75.3: Retire failed connection")
 			end
+		end)
+	end)
+
+	testaux.case("Test 77: Malformed handshakes release the login slot", function()
+		local cases = {
+			{packet = "\x0a8.0.0", err = "unfinished string"},
+			{packet = "\x0a8\0" .. string.rep("\0", 20), err = "data string too short"},
+			{packet = "\x0a8\0" .. string.rep("\0", 30), err = "data string too short"},
+			{packet = greetingpacket(nil, ""):sub(1, -4), err = "truncated auth data"},
+			{packet = greetingpacket():sub(1, -2), err = "unfinished string"},
+			{packet = greetingpacket(nil, "unknown"), err = "unsupported auth plugin: unknown"},
+			{switch = "\xfeunknown\0" .. SCRAMBLE .. "\0", err = "unsupported auth plugin: unknown"},
+			{switch = "\xfemysql_native_password", err = "unfinished string"},
+			{switch = "\xfesha256_password\0\0", err = "empty auth switch data"},
+			{switch = "\xfesha256_password\0" .. SCRAMBLE, err = "unterminated auth switch data"},
+		}
+		local attempt = 0
+		withpeer(33202, nil, function(sock)
+			attempt = attempt + 1
+			local case = cases[attempt]
+			if case.switch then
+				greeting(sock)
+				sendmessage(sock, case.switch, 2)
+			else
+				sendmessage(sock, case.packet, 0)
+			end
+		end, function(pool)
+			for _, case in ipairs(cases) do
+				local result, err = pool:ping()
+				testaux.asserteq(result, nil, "Test 77.1: Reject malformed login")
+				testaux.assertcontains(err.message, case.err, "Test 77.2: Report handshake error")
+				testaux.asserteq(pool.open_count, 0, "Test 77.4: Release failed session")
+			end
+		end)
+	end)
+
+	testaux.case("Test 78: Login reports public key and encryption errors", function()
+		local attempt = 0
+		withpeer(33203, {password = string.rep("a", 300)}, function(sock)
+			attempt = attempt + 1
+			if attempt == 1 then
+				greeting(sock, nil, "caching_sha2_password")
+				sendmessage(sock, "\1\4", 2)
+				assert(readmessage(sock) == "\2")
+				sendmessage(sock, "\1invalid public key", 4)
+			else
+				greeting(sock)
+				sendmessage(sock, "\xfesha256_password\0" .. SCRAMBLE .. "\0", 2)
+				assert(readmessage(sock) == "\1")
+				sendmessage(sock, "\1" .. PUBLIC_KEY, 4)
+			end
+		end, function(pool)
+			local errors = {"failed to load server public key", "failed to encrypt password"}
+			for _, reason in ipairs(errors) do
+				local result, err = pool:ping()
+				testaux.asserteq(result, nil, "Test 78.1: Reject failed key exchange")
+				testaux.assertcontains(err.message, reason, "Test 78.2: Report key exchange error")
+				testaux.asserteq(pool.open_count, 0, "Test 78.3: Release failed session")
+			end
+		end)
+	end)
+
+	testaux.case("Test 79: Login exceptions release the connection", function()
+		-- A NUL in the username makes string.pack raise during login.
+		withpeer(33204, {user = "test\0user"}, function(sock)
+			sendmessage(sock, greetingpacket(), 0)
+		end, function(pool)
+			local result, err = pool:ping()
+			testaux.asserteq(result, nil, "Test 79.1: Reject invalid login")
+			testaux.asserteq(err.type, "ERR", "Test 79.2: Return a login error")
+			testaux.asserteq(pool.open_count, 0, "Test 79.4: Release failed session")
 		end)
 	end)
 end
