@@ -9,7 +9,6 @@ local c = require "silly.store.mysql.c"
 local logger = require "silly.logger"
 
 local sub = string.sub
-local strgsub = string.gsub
 local strbyte = string.byte
 local strchar = string.char
 local strrep = string.rep
@@ -29,6 +28,7 @@ local digest = hash.digest
 local sha1 = hash.new("sha1")
 local sha256 = hash.new("sha256")
 local pkey = require "silly.crypto.pkey"
+local xor = require "silly.crypto.utils".xor
 
 local C
 local P
@@ -156,15 +156,17 @@ local CLIENT_SECURE_CONNECTION<const> = 32768
 local CLIENT_MULTI_STATEMENTS<const> = 65536
 local CLIENT_MULTI_RESULTS<const> = 131072
 
-local CLIENT_SSL<const> = 0x00000800
 local CLIENT_PLUGIN_AUTH<const> = 0x00080000
 local CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA<const> = 0x00200000
 local DEFAULT_AUTH_PLUGIN<const> = "mysql_native_password"
 
--- caching_sha2_password protocol constants
-local CACHE_SHA2_FAST_AUTH_SUCCESS<const> = 0x03
-local CACHE_SHA2_FULL_AUTH_REQUEST<const> = 0x04
-local CACHE_SHA2_REQUEST_PUBLIC_KEY<const> = 0x02
+local AUTH_SWITCH<const> = 0xfe
+local AUTH_MORE<const> = 0x01
+
+-- caching_sha2_password replies include the AuthMoreData tag.
+local CACHE_SHA2_FAST_AUTH_SUCCESS<const> = "\x01\x03"
+local CACHE_SHA2_FULL_AUTH_REQUEST<const> = "\x01\x04"
+local CACHE_SHA2_REQUEST_PUBLIC_KEY<const> = "\x02"
 
 -- the following charset map is generated from the following mysql query:
 --   SELECT CHARACTER_SET_NAME, ID
@@ -255,47 +257,6 @@ local function parse_ok(conn, data)
 	return pkt, nil
 end
 
-local function compute_token(password, scramble)
-	if password == "" then
-		return ""
-	end
-
-	local stage1 = digest(sha1, password)
-	local stage2 = digest(sha1, stage1)
-	local stage3 = digest(sha1, scramble .. stage2)
-
-	local i = 0
-	return strgsub(stage3, ".",
-		function(x)
-			i = i + 1
-			-- ~ is xor in lua 5.3
-			return strchar(strbyte(x) ~ strbyte(stage1, i))
-		end
-	)
-end
-
-local function compute_token_sha256(password, scramble)
-	if password == "" then
-		return ""
-	end
-
-	-- caching_sha2_password algorithm (MySQL 8+):
-	-- XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || scramble))
-
-	local message1 = digest(sha256, password)                       -- SHA256(password)
-	local message1_hash = digest(sha256, message1)                  -- SHA256(SHA256(password))
-	local message2 = digest(sha256, message1_hash .. scramble)      -- SHA256(SHA256(SHA256(password)) || scramble)
-
-	local i = 0
-	local token = strgsub(message1, ".",
-		function(x)
-			i = i + 1
-			return strchar(strbyte(x) ~ strbyte(message2, i))
-		end
-	)
-	return token
-end
-
 --- @param conn conn
 --- @param req string
 --- @return string|string[]
@@ -366,30 +327,143 @@ local function read_packet(conn)
 	end
 end
 
-local zero_23 = strrep("\0", 23)
+-- A plugin produces a response and can install a handler for the next
+-- AuthMoreData packet. Each handler is consumed once. A nil response
+-- waits for the next packet, while "" sends an empty packet.
+--- @class mysql_auth
+--- @field plugin string
+--- @field password string
+--- @field scramble string
+--- @field more? fun(auth: mysql_auth, data: string): string?, string?
+
+--- @param auth mysql_auth
+local function mysql_native_password(auth)
+	local password = auth.password
+	if password == "" then
+		return ""
+	end
+
+	local stage1 = digest(sha1, password)
+	local stage2 = digest(sha1, stage1)
+	local stage3 = digest(sha1, auth.scramble .. stage2)
+	return xor(stage3, stage1)
+end
+
+--- @param auth mysql_auth
+--- @param data string
+local function encrypt_password(auth, data)
+	-- sha256_password also accepts a bare PEM key without the AuthMoreData tag.
+	if strbyte(data) == AUTH_MORE then
+		data = sub(data, 2)
+	elseif auth.plugin ~= "sha256_password" or sub(data, 1, 11) ~= "-----BEGIN " then
+		return nil, "expected server public key"
+	end
+	local public_key, err = pkey.new(data)
+	if not public_key then
+		return nil, "failed to load server public key: " .. err
+	end
+
+	-- XOR the NUL-terminated password with the current challenge before RSA.
+	local password = xor(auth.scramble, auth.password .. "\0")
+	local encrypted, err = public_key:encrypt(password, pkey.RSA_PKCS1_OAEP, "sha1")
+	if not encrypted then
+		return nil, "failed to encrypt password: " .. err
+	end
+	return encrypted
+end
+
+--- @param auth mysql_auth
+local function sha256_password(auth)
+	if auth.password == "" then
+		return "\0"
+	end
+	auth.more = encrypt_password
+	return "\x01" -- Request the server's public key.
+end
+
+--- @param auth mysql_auth
+--- @param data string
+local function caching_sha2_more(auth, data)
+	if data == CACHE_SHA2_FAST_AUTH_SUCCESS then
+		-- Fast authentication still ends with a separate OK or ERR.
+		return nil
+	end
+	if data == CACHE_SHA2_FULL_AUTH_REQUEST then
+		auth.more = encrypt_password
+		return CACHE_SHA2_REQUEST_PUBLIC_KEY
+	end
+	return nil, "unexpected caching_sha2_password data"
+end
+
+--- @param auth mysql_auth
+local function caching_sha2_password(auth)
+	auth.more = caching_sha2_more
+	local password = auth.password
+	if password == "" then
+		return ""
+	end
+
+	-- XOR(SHA256(password), SHA256(SHA256(SHA256(password)) || scramble))
+	auth.scramble = sub(auth.scramble, 1, 20)
+	local stage1 = digest(sha256, password)
+	local stage2 = digest(sha256, stage1)
+	local stage3 = digest(sha256, stage2 .. auth.scramble)
+	return xor(stage3, stage1)
+end
+
+-- AuthSwitchRequest carries opaque plugin data. These password plugins
+-- expect a NUL-terminated challenge in place of the handshake scramble.
+local function password_plugin(start)
+	return function(auth, data)
+		if data then
+			if #data <= 1 then
+				return nil, "empty auth switch data"
+			end
+			if strbyte(data, -1) ~= 0 then
+				return nil, "unterminated auth switch data"
+			end
+			auth.scramble = sub(data, 1, -2)
+		end
+		return start(auth)
+	end
+end
+
+local auth_plugins = {
+	mysql_native_password = password_plugin(mysql_native_password),
+	sha256_password = password_plugin(sha256_password),
+	caching_sha2_password = password_plugin(caching_sha2_password),
+}
+
+--- @param auth mysql_auth
+--- @param switch? string
+local function start_auth(auth, switch)
+	local data
+	if switch then
+		local plugin, pos = strunpack("<z", switch, 2)
+		auth.plugin = plugin
+		auth.more = nil
+		data = sub(switch, pos)
+	end
+	local start = auth_plugins[auth.plugin]
+	if not start then
+		return nil, "unsupported auth plugin: " .. auth.plugin
+	end
+	return start(auth, data)
+end
+
+local handshake_fmt<const> = "<zI4c8I1I2I1I2I2I1" .. strrep("x", 10) -- reserved bytes
 
 --- @param conn conn
---- @return boolean, err_packet|nil
-local function _mysql_login(conn)
-	local packet, err = read_packet(conn)
-	if not packet then
-		return false, {
-			type = "ERR",
-			message = err
-		}
-	end
-	if strbyte(packet) == ERR then
-		return false, parse_err(conn, packet)
-	end
+--- @param packet string
+--- @return mysql_auth?, err_packet?
+local function parse_handshake(conn, packet)
 	local protocol_ver = strbyte(packet)
-	if protocol_ver ~= 10 then
-		return false, {
-			type = "ERR",
-			message = "unsupported protocol version: " .. protocol_ver
-		}
+	if protocol_ver == ERR then
+		return nil, parse_err(conn, packet)
 	end
-	local auth_plugin_data_part2 = ""
-	local auth_plugin_name = DEFAULT_AUTH_PLUGIN
+	if protocol_ver ~= 10 then
+		return nil, protocol_error(conn, "unsupported protocol version: " .. protocol_ver)
+	end
 	local server_ver,			--string<NUL>
 		connection_id,			--int<4>
 		auth_plugin_data_part1,		--string<8>
@@ -399,410 +473,119 @@ local function _mysql_login(conn)
 		server_status,			--int<2>
 		server_cap2, 			--int<2>
 		auth_plugin_data_len,		--int<1>
-		pos = strunpack("<zI4c8I1I2I1I2I2I1", packet, 2)
-	pos = pos + 10 --skip filler
+		pos = strunpack(handshake_fmt, packet, 2)
 	server_cap = server_cap | server_cap2 << 16
-	if server_cap & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA ~= 0 then
-		-- The auth_plugin_data_len from the handshake is the length of auth data to be sent
-		-- For caching_sha2_password, it's 20 bytes total (8 bytes part1 + 12 bytes part2)
-		-- But the packet structure has: 8 bytes part1 + auth_plugin_data_len bytes of part2 + 1 byte NUL
-		-- So part2 is auth_plugin_data_len - 8 bytes, but we should read only 12 bytes for the scramble
-		local len = 12  -- For caching_sha2_password, we always want exactly 12 bytes for part2
-		auth_plugin_data_part2 = sub(packet, pos, pos + len - 1)
-		pos = pos + len + 1  -- +1 to skip the trailing NUL that separates part2 from auth_plugin_name
+	local scramble = auth_plugin_data_part1
+	if server_cap & CLIENT_SECURE_CONNECTION ~= 0 then
+		local len = math.max(13, auth_plugin_data_len - 8)
+		if #packet - pos + 1 < len then
+			return nil, protocol_error(conn, "truncated auth data")
+		end
+		scramble = scramble .. sub(packet, pos, pos + len - 2)
+		pos = pos + len
 	end
+	local plugin = DEFAULT_AUTH_PLUGIN
 	if server_cap & CLIENT_PLUGIN_AUTH ~= 0 then
-		auth_plugin_name = strunpack("<z", packet, pos)
+		plugin = strunpack("<z", packet, pos)
 	end
 	conn.protocol_version = protocol_ver
 	conn.server_version = server_ver
 	conn.connection_id = connection_id
 	conn.server_capabilities = server_cap
-	---@cast server_collation number
 	conn.server_collation = server_collation
-	---@cast server_status number
 	conn.server_status = server_status
-	conn.auth_plugin_name = auth_plugin_name
-
-	local pool = conn.pool
-	local scramble = auth_plugin_data_part1 .. auth_plugin_data_part2
-
-	-- For caching_sha2_password, scramble should be exactly 20 bytes (without trailing NUL)
-	-- MySQL sends part1 (8 bytes) + part2 (12+ bytes), where part2 may have trailing NUL
-
-	if auth_plugin_name == "caching_sha2_password" and #scramble > 20 then
-		scramble = sub(scramble, 1, 20)
-	end
-
-	-- Compute token based on auth plugin
-	local token
-	if auth_plugin_name == "caching_sha2_password" then
-		token = compute_token_sha256(pool.password, scramble)
-	else
-		-- default to mysql_native_password
-		token = compute_token(pool.password, scramble)
-	end
-
-	-- Build client capabilities flags
-	-- Only set plugin auth flags if server supports them
-	local client_flags = CLIENT_LONG_PASSWORD |
-			 CLIENT_FOUND_ROWS |
-			 CLIENT_LONG_FLAG |
-			 CLIENT_CONNECT_WITH_DB |
-			 CLIENT_NO_SCHEMA |
-			 CLIENT_IGNORE_SPACE |
-			 CLIENT_PROTOCOL_41 |
-			 CLIENT_TRANSACTIONS |
-			 CLIENT_SECURE_CONNECTION |
-			 CLIENT_MULTI_STATEMENTS |
-			 CLIENT_MULTI_RESULTS
-
-	-- Add plugin auth capabilities if server supports them
-	local send_plugin_name = false
-	if server_cap & CLIENT_PLUGIN_AUTH ~= 0 then
-		client_flags = client_flags | CLIENT_PLUGIN_AUTH
-		send_plugin_name = true
-	end
-	if server_cap & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA ~= 0 then
-		client_flags = client_flags | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
-	end
-
-	-- Build handshake response packet
-	-- Format depends on capabilities:
-	-- - Basic: client_flags(4) + max_packet_size(4) + charset(1) + filler(23) +
-	--          user(z) + auth_response(lenenc) + database(z)
-	-- - With CLIENT_PLUGIN_AUTH: ... + auth_plugin_name(z)
-	local req
-	if send_plugin_name then
-		req = strpack("<I4I4c1c23zs1zz",
-			client_flags,
-			pool.max_packet_size,
-			pool.charset,
-			zero_23,
-			pool.user,
-			token,  -- s1 format is compatible with lenenc for length < 251
-			pool.database,
-			auth_plugin_name
-		)
-	else
-		req = strpack("<I4I4c1c23zs1z",
-			client_flags,
-			pool.max_packet_size,
-			pool.charset,
-			zero_23,
-			pool.user,
-			token,
-			pool.database
-		)
-	end
-	local ok, err = tcp_write(conn.fd, compose_packet(conn, req))
-	if not ok then
-		return false, {
-			type = "ERR",
-			message = "failed to write auth packet: " .. err
-		}
-	end
-	local data, err = read_packet(conn)
-	if not data then
-		return false, {
-			type = "ERR",
-			message = err
-		}
-	end
-	local first_byte = strbyte(data)
-
-	-- Handle EOF packet which could be auth switch request
-	-- In MySQL protocol, 0xFE can mean different things based on packet length:
-	-- - length < 9: EOF packet (old protocol, deprecated)
-	-- - length >= 9: Auth Switch Request or Auth More Data
-	if first_byte == EOF and #data >= 9 then
-		-- This is an Auth Switch Request
-		-- Format: 0xFE + plugin_name<NUL> + plugin_data<NUL>
-		local switch_plugin_name, pos = strunpack("<z", data, 2)
-		-- Auth data includes trailing NUL which needs to be removed for correct scramble length
-		local switch_auth_data = sub(data, pos, #data - 1)
-
-		-- Server wants us to switch auth method
-		-- Compute new token with the new method and scramble
-		local new_token
-		if switch_plugin_name == "caching_sha2_password" then
-			new_token = compute_token_sha256(pool.password, switch_auth_data)
-		elseif switch_plugin_name == "mysql_native_password" then
-			new_token = compute_token(pool.password, switch_auth_data)
-		elseif switch_plugin_name == "sha256_password" then
-			-- sha256_password is deprecated in MySQL 8.0+ (use caching_sha2_password instead)
-			-- For sha256_password, we need to send password encrypted with server's public key
-			-- or plain text if using TLS (which we don't support yet)
-			-- Since we don't have TLS, we need to send 0x01 byte to request public key
-			new_token = "\x01"
-		else
-			return false, {
-				type = "ERR",
-				message = "unsupported auth switch plugin: " .. switch_plugin_name
-			}
-		end
-
-		-- Send switched auth response
-		-- For mysql_native_password and caching_sha2_password, send raw token (20 or 32 bytes)
-		-- For sha256_password, send 0x01 to request public key
-		ok, err = tcp_write(conn.fd, compose_packet(conn, new_token))
-		if not ok then
-			return false, {
-				type = "ERR",
-				message = "failed to write auth switch packet: " .. err
-			}
-		end
-
-		-- For sha256_password, handle public key exchange
-		if switch_plugin_name == "sha256_password" then
-			-- Read public key packet
-			data, err = read_packet(conn)
-			if not data then
-				return false, {
-					type = "ERR",
-					message = "failed to read public key for sha256_password: " .. err
-				}
-			end
-
-			-- Check for error packet (e.g., invalid user)
-			local pkey_first_byte = strbyte(data)
-			if pkey_first_byte == ERR then
-				return false, parse_err(conn, data)
-			end
-
-			-- For debugging: check if this is an OK packet (authentication might have succeeded)
-			if pkey_first_byte == OK then
-				-- Authentication succeeded without needing public key
-				-- This might happen if password is empty or for other reasons
-				return true, nil
-			end
-
-			-- Public key should start with "-----BEGIN PUBLIC KEY-----" or might be length-prefixed
-			-- MySQL sends public key in plain format, may need to skip first byte if it's a length indicator
-			local pubkey_data = data
-			if not pubkey_data:match("^%-%-%-%-%-BEGIN") then
-				-- Try skipping first byte (might be a type indicator)
-				if #data > 1 then
-					pubkey_data = sub(data, 2)
-				end
-				if not pubkey_data:match("^%-%-%-%-%-BEGIN") then
-					return false, {
-						type = "ERR",
-						message = string.format("invalid public key format for sha256_password (first bytes: %02x %02x %02x)",
-							strbyte(data, 1) or 0, strbyte(data, 2) or 0, strbyte(data, 3) or 0)
-					}
-				end
-			end
-
-			-- Load public key
-			local public_key, err = pkey.new(pubkey_data)
-			if not public_key then
-				return false, {
-					type = "ERR",
-					message = "failed to load server public key for sha256_password: " .. err
-				}
-			end
-			-- Encrypt password: XOR(password + NULL, scramble) then RSA encrypt
-			local pass_null = pool.password .. "\0"
-			local scrambled_pass = ""
-			for i = 1, #pass_null do
-				scrambled_pass = scrambled_pass .. strchar(strbyte(pass_null, i) ~ strbyte(switch_auth_data, (i - 1) % #switch_auth_data + 1))
-			end
-
-			local success2, encrypted_pass = pcall(public_key.encrypt, public_key, scrambled_pass, pkey.RSA_PKCS1_OAEP, "sha1")
-			if not success2 then
-				return false, {
-					type = "ERR",
-					message = "failed to encrypt password for sha256_password: " .. tostring(encrypted_pass)
-				}
-			end
-
-			-- Send encrypted password
-			ok, err = tcp_write(conn.fd, compose_packet(conn, encrypted_pass))
-			if not ok then
-				return false, {
-					type = "ERR",
-					message = "failed to write encrypted password for sha256_password: " .. err
-				}
-			end
-		end
-
-		-- Read response after switch
-		data, err = read_packet(conn)
-		if not data then
-			return false, {
-				type = "ERR",
-				message = err
-			}
-		end
-		first_byte = strbyte(data)
-		auth_plugin_name = switch_plugin_name
-	end
-
-	-- Handle caching_sha2_password full auth
-	if auth_plugin_name == "caching_sha2_password" and first_byte == 0x01 then
-		local second_byte = strbyte(data, 2)
-		if second_byte == CACHE_SHA2_FAST_AUTH_SUCCESS then
-			-- Fast auth successful, read final OK packet
-			data, err = read_packet(conn)
-			if not data then
-				return false, {
-					type = "ERR",
-					message = err
-				}
-			end
-			first_byte = strbyte(data)
-		elseif second_byte == CACHE_SHA2_FULL_AUTH_REQUEST then
-			-- Server requests full authentication
-			-- For non-TLS connections, we must use RSA encryption
-
-			-- Request server's public key
-			ok, err = tcp_write(conn.fd, compose_packet(conn, "\x02"))
-			if not ok then
-				return false, {
-					type = "ERR",
-					message = "failed to write request for public key: " .. err
-				}
-			end
-
-			-- Read server's public key
-			data, err = read_packet(conn)
-			if not data then
-				return false, {
-					type = "ERR",
-					message = "failed to read server public key: " .. err
-				}
-			end
-
-			-- Check if this is an auth more data packet (0x01) containing the public key
-			local first_pkey_byte = strbyte(data)
-			if first_pkey_byte ~= 0x01 then
-				return false, {
-					type = "ERR",
-					message = string.format("expected auth more data packet with public key, got 0x%02x", first_pkey_byte)
-				}
-			end
-
-			-- Skip the 0x01 byte and extract the public key
-			local pubkey_data = sub(data, 2)
-
-			local public_key, err = pkey.new(pubkey_data)
-			if not public_key then
-				return false, {
-					type = "ERR",
-					message = "failed to load server public key: " .. err
-				}
-			end
-			-- Encrypt password: XOR(password + NULL, scramble) then RSA encrypt
-			local pass_null = pool.password .. "\0"
-			local scramble = auth_plugin_data_part1 .. auth_plugin_data_part2
-			local scrambled_pass = ""
-			for i = 1, #pass_null do
-				scrambled_pass = scrambled_pass .. strchar(strbyte(pass_null, i) ~ strbyte(scramble, (i - 1) % #scramble + 1))
-			end
-
-			local encrypted_pass, err = public_key:encrypt(scrambled_pass, pkey.RSA_PKCS1_OAEP, "sha1")
-			if not encrypted_pass then
-				return false, {
-					type = "ERR",
-					message = "failed to encrypt password: " .. err
-				}
-			end
-
-			-- Send encrypted password
-			ok, err = tcp_write(conn.fd, compose_packet(conn, encrypted_pass))
-			if not ok then
-				return false, {
-					type = "ERR",
-					message = "failed to write encrypted password: " .. err
-				}
-			end
-
-			-- Read final response
-			data, err = read_packet(conn)
-			if not data then
-				return false, {
-					type = "ERR",
-					message = err
-				}
-			end
-			first_byte = strbyte(data)
-		elseif second_byte == CACHE_SHA2_REQUEST_PUBLIC_KEY then
-			-- Request server's public key
-			ok, err = tcp_write(conn.fd, compose_packet(conn, "\x02"))
-			if not ok then
-				return false, {
-					type = "ERR",
-					message = "failed to write request for public key: " .. err
-				}
-			end
-
-			-- Read server's public key
-			data, err = read_packet(conn)
-			if not data then
-				return false, {
-					type = "ERR",
-					message = "failed to read server public key: " .. err
-				}
-			end
-
-			local success, result = pcall(pkey.new, data)
-			if not success then
-				return false, {
-					type = "ERR",
-					message = "failed to load server public key: " .. tostring(result)
-				}
-			end
-			local public_key = result
-
-			-- Encrypt password
-			local pass_null = pool.password .. "\0"
-			local scramble = auth_plugin_data_part1 .. auth_plugin_data_part2
-			local scrambled_pass = ""
-			for i = 1, #pass_null do
-				scrambled_pass = scrambled_pass .. strchar(strbyte(pass_null, i) ~ strbyte(scramble, (i - 1) % #scramble + 1))
-			end
-
-			local success2, encrypted_pass = pcall(public_key.encrypt, public_key, scrambled_pass, pkey.RSA_PKCS1_OAEP, "sha1")
-			if not success2 then
-				return false, {
-					type = "ERR",
-					message = "failed to encrypt password: " .. tostring(encrypted_pass)
-				}
-			end
-
-			-- Send encrypted password
-			ok, err = tcp_write(conn.fd, compose_packet(conn, encrypted_pass))
-			if not ok then
-				return false, {
-					type = "ERR",
-					message = "failed to write encrypted password: " .. err
-				}
-			end
-
-			-- Read final response
-			data, err = read_packet(conn)
-			if not data then
-				return false, {
-					type = "ERR",
-					message = err
-				}
-			end
-			first_byte = strbyte(data)
-		end
-	end
-
-	if first_byte == ERR then
-		return false, parse_err(conn, data)
-	end
-	if first_byte == OK then
-		conn.is_broken = false
-		return true, nil
-	end
-	return false, {
-		type = "ERR",
-		message = "packet type: " .. first_byte
+	return {
+		plugin = plugin,
+		password = conn.pool.password,
+		scramble = scramble,
 	}
+end
+
+local client_flags<const> = CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS |
+	CLIENT_LONG_FLAG | CLIENT_CONNECT_WITH_DB | CLIENT_NO_SCHEMA |
+	CLIENT_IGNORE_SPACE | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS |
+	CLIENT_SECURE_CONNECTION | CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS
+
+-- Flags, maximum packet size, charset, 23 reserved bytes, user, token and database.
+-- For the supported plugins the token is shorter than 251 bytes, so s1 also
+-- encodes the length correctly with CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA.
+local response_fmt<const> = "<I4I4c1" .. strrep("x", 23) .. "zs1z"
+local plugin_response_fmt<const> = response_fmt .. "z"
+
+local function compose_handshake(conn, plugin, token)
+	local pool = conn.pool
+	local flags = client_flags | (conn.server_capabilities &
+		(CLIENT_PLUGIN_AUTH | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA))
+	local fmt = response_fmt
+	if flags & CLIENT_PLUGIN_AUTH ~= 0 then
+		fmt = plugin_response_fmt
+	end
+	return strpack(fmt, flags, pool.max_packet_size, pool.charset,
+		pool.user, token, pool.database, plugin)
+end
+
+--- @param conn conn
+--- @return boolean, err_packet|nil
+local function conn_login(conn)
+	local fd = conn.fd
+	local packet, err = read_packet(conn)
+	if not packet then
+		return false, {type = "ERR", message = err}
+	end
+	local auth, err = parse_handshake(conn, packet)
+	if not auth then
+		return false, err
+	end
+	local response, err = start_auth(auth)
+	if not response then
+		return false, protocol_error(conn, err)
+	end
+	response = compose_handshake(conn, auth.plugin, response)
+
+	-- Only the first reply to the handshake can switch plugins.
+	local can_switch = true
+	while true do
+		if response then
+			local ok, err = fd:write(compose_packet(conn, response))
+			if not ok then
+				return false, {
+					type = "ERR",
+					message = "failed to write auth packet: " .. err
+				}
+			end
+		end
+		packet, err = read_packet(conn)
+		if not packet then
+			return false, {type = "ERR", message = err}
+		end
+		local tag = strbyte(packet)
+		if tag == ERR then
+			return false, parse_err(conn, packet)
+		elseif tag == OK then
+			local ok, err = parse_ok(conn, packet)
+			if not ok then
+				return false, err
+			end
+			conn.auth_plugin_name = auth.plugin
+			conn.is_broken = false
+			return true, nil
+		elseif tag == AUTH_SWITCH then
+			if not can_switch then
+				return false, protocol_error(conn, "unexpected auth switch")
+			end
+			response, err = start_auth(auth, packet)
+		elseif auth.more then
+			local more = auth.more
+			auth.more = nil
+			response, err = more(auth, packet)
+		else
+			return false, protocol_error(conn, "unexpected authentication packet")
+		end
+		if err then
+			return false, protocol_error(conn, err)
+		end
+		can_switch = false
+	end
 end
 
 --- @param conn conn
@@ -1096,9 +879,13 @@ local function conn_new(pool)
 		auth_plugin_name = "",
 		is_autocommit = true,
 	}, cmt)
-	local ok, err = _mysql_login(conn)
-	if not ok then
+	-- Packing, unpacking and computing the login token can raise.
+	local ok, result, err = pcall(conn_login, conn)
+	if not ok or not result then
 		conn_close(conn)
+		if not ok then
+			return nil, {type = "ERR", message = result}
+		end
 		return nil, err
 	end
 	return conn, nil
