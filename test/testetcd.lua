@@ -1,3 +1,4 @@
+-- The live tests from test/etcdcheck.lua are now in test/integration/testetcd.lua.
 local silly = require "silly"
 local task = require "silly.task"
 local time = require "silly.time"

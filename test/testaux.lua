@@ -1,5 +1,6 @@
 local silly = require "silly"
 local hive = require "silly.hive"
+local task = require "silly.task"
 local time = require "silly.time"
 local json = require "silly.encoding.json"
 local metrics = require "silly.metrics.c"
@@ -22,6 +23,24 @@ function testaux.await(signal, label, timeout)
 	time.cancel(timer)
 	assert(value, err)
 	return value
+end
+
+-- Return once the task has started, so the caller can check what it is waiting for.
+function testaux.forkresult(fn)
+	local pcall = silly.pcall
+	local started, done = channel.new(), channel.new()
+	task.fork(function()
+		started:push(true)
+		done:push(table.pack(pcall(fn)))
+	end)
+	testaux.await(started, "task started")
+	return done
+end
+
+function testaux.awaitresult(done, label)
+	local result = testaux.await(done, label)
+	assert(result[1], result[2])
+	return table.unpack(result, 2, result.n)
 end
 
 -- Use only when elapsed time is itself a test input (e.g. read deadlines).

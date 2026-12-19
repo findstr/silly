@@ -17,134 +17,87 @@ local errno = require "silly.errno"
 -- codes (defined by redis itself) are legitimate for application logic.
 local ECLOSED<const> = errno.CLOSED
 
-local function asserteq(cmd, expect_success, expect_value, success, value)
-	if type(value) == "table" then
-		value = value[1]
-	end
-	print(string.format('====%s:%s', cmd, success and "success" or "fail"))
-	testaux.asserteq(success, expect_success, cmd)
-	if success then	--Redis 3.2 has different error message
-		testaux.asserteq(value, expect_value, cmd)
-	end
-	collectgarbage("collect")
-end
-
 -- Create a single fake Redis server instance for all tests
 local fake_server = fakeredis.new(16379)
 fake_server:start()
 
--- Test 1: Basic Redis operations (original testbasic)
-testaux.case("Test 1: Basic Redis operations", function()
-	print("-----Test 1: Basic Redis operations-----")
-	local db = redis.new {
-		addr = "127.0.0.1:6379",
-		db = 11,
-	}
-	db:flushdb()
-	asserteq("PING", true, "PONG", db:ping())
-	asserteq("SET foo bar", true, "OK", db:set("foo", "bar"))
-	asserteq("GET foo", true, "bar", db:get("foo"))
-	asserteq("KEYS fo*", true, "foo", db:keys("fo*"))
-	asserteq("EXISTS foo", true, 1, db:exists("foo"))
-	asserteq("EXISTS hello", true, 0, db:exists("hello"))
-	asserteq("DEL foo", true, 1, db:del("foo"))
-	asserteq("EXISTS foo", true, 0, db:exists("foo"))
-	asserteq("DEL foo", true, 0, db:del("foo"))
-	asserteq("SET foo 1", true, "OK", db:set("foo", 1))
-	asserteq("TYPE foo", true, "string", db:type("foo"))
-	asserteq("TYPE bar", true, "none", db:type("bar"))
-	asserteq("LPUSH bar 1", true, 1, db:lpush("bar", 1))
-	asserteq("TYPE bar", true, "list", db:type("bar"))
-	asserteq("STRLEN bar", false, "ERR Operation against a key holding the wrong kind of value", db:strlen("bar"))
-	asserteq("HMSET hash k1 v1 k2 v2", true, "OK", db:hmset("hash", "k1", "v1", "k2", "v2"))
-	asserteq("HGET hash k1", true, "v1", db:hget("hash", "k1"))
-	asserteq("HGETALL hash", true, "k1", db:hgetall("hash"))
+-- Tests 1-3 also run against Redis in test/integration/testredis.lua.
+testaux.case("Test 1: Decode bulk strings, integers and arrays", function()
+	fake_server:set_handler(function(cmd, args)
+		if cmd == "ECHO" then
+			local value = args[2]
+			return "$" .. #value .. "\r\n" .. value .. "\r\n"
+		elseif cmd == "EXISTS" then
+			return ":0\r\n"
+		elseif cmd == "MGET" then
+			return "*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n"
+		end
+		return "-ERR unexpected command\r\n"
+	end)
+	local db = redis.new { addr = "127.0.0.1:16379" }
+	local payload = "a\r\nb\0c"
+	local ok, value = db:echo(payload)
+	assert(ok, value)
+	testaux.asserteq(value, payload, "Test 1.1: Keep binary data")
+	ok, value = db:exists("absent")
+	assert(ok, value)
+	testaux.asserteq(value, 0, "Test 1.2: Read zero as an integer")
+	ok, value = db:mget("a", "b")
+	assert(ok, value)
+	testaux.asserteq(value, {"foo", "bar"}, "Test 1.3: Read both array items")
 	db:close()
-	testaux.success("Test 1: Basic Redis operations passed")
 end)
 
--- Test 2: Concurrent operations (original concurrent test)
-testaux.case("Test 2: Concurrent operations", function()
-	print("-----Test 2: Concurrent operations (1024 requests)-----")
-	local db = redis.new {
-		addr = "127.0.0.1:6379",
-		db = 11,
-	}
-	local testcount = 1024
-	local finish = 0
-	local idx = 0
+testaux.case("Test 2: Route concurrent replies to the right callers", function()
+	local count = 32
+	local replies = {}
+	local ready = channel.new()
+	fake_server:set_handler(function(cmd, args, _, client)
+		if cmd ~= "GET" then
+			return "-ERR unexpected command\r\n"
+		end
+		local key = args[2]
+		replies[#replies + 1] = "$" .. #key .. "\r\n" .. key .. "\r\n"
+		if #replies == count then
+			ready:push(client)
+		end
+	end)
 
-	db:del("foo")
+	local db = redis.new { addr = "127.0.0.1:16379" }
 	local wg = waitgroup.new()
-	for i = 1, testcount do
+	local values = {}
+	for i = 1, count do
 		wg:fork(function()
-			idx = idx + 1
-			local id = idx
-			local ok, get = db:incr("foo")
-			time.sleep(math.random(1, 100))
-			testaux.asserteq(ok, true, "INCR foo")
-			testaux.asserteq(id, get, "INCR foo")
-			finish = finish + 1
+			local ok, value = db:get(i)
+			values[i] = ok and value
 		end)
-		time.sleep(math.random(0, 10))
 	end
+	-- Hold the responses until all callers have sent their requests.
+	local peer = testaux.await(ready, "concurrent GET requests")
+	assert(peer:write(table.concat(replies)))
 	wg:wait()
+	for i = 1, count do
+		testaux.asserteq(values[i], tostring(i), "Test 2: GET " .. i)
+	end
 	db:close()
-	testaux.success("Test 2: Concurrent operations passed")
 end)
 
--- Test 3: Pipeline operations with return value validation
-testaux.case("Test 3: Pipeline operations", function()
-	print("-----Test 3: Pipeline operations-----")
-	local db = redis.new {
-		addr = "127.0.0.1:6379",
-		db = 11,
-	}
-
-	-- Test 3.1: Basic pipeline
-	db:flushdb()
-	local results, err = db:pipeline({
-		{"SET", "key1", "value1"},
-		{"SET", "key2", "value2"},
-		{"GET", "key1"},
-		{"GET", "key2"},
-	})
-	testaux.assertneq(results, nil, "Test 3.1: Pipeline should succeed")
-	testaux.asserteq(err, nil, "Test 3.1: Pipeline should not return error")
-	assert(results)
-	-- Verify pipeline return format: {success1, result1, success2, result2, ...}
-	testaux.asserteq(results[1], true, "Test 3.2: First SET should succeed")
-	testaux.asserteq(results[2], "OK", "Test 3.2: First SET should return OK")
-	testaux.asserteq(results[3], true, "Test 3.3: Second SET should succeed")
-	testaux.asserteq(results[4], "OK", "Test 3.3: Second SET should return OK")
-	testaux.asserteq(results[5], true, "Test 3.4: First GET should succeed")
-	testaux.asserteq(results[6], "value1", "Test 3.4: First GET should return value1")
-	testaux.asserteq(results[7], true, "Test 3.5: Second GET should succeed")
-	testaux.asserteq(results[8], "value2", "Test 3.5: Second GET should return value2")
-
-	-- Test 3.6: Pipeline with error (wrong type operation)
-	db:lpush("list_key", "item1")
-	results, err = db:pipeline({
-		{"GET", "key1"},
-		{"STRLEN", "list_key"},  -- This will fail
-		{"GET", "key2"},
-	})
-	testaux.assertneq(results, nil, "Test 3.6: Pipeline should return even with error")
-	assert(results)
-	testaux.asserteq(results[1], true, "Test 3.6: First command should succeed")
-	testaux.asserteq(results[2], "value1", "Test 3.6: First command should return value")
-	testaux.asserteq(results[3], false, "Test 3.6: Second command should fail")
-	testaux.assertneq(results[4], nil, "Test 3.6: Error message should exist")
-	testaux.asserteq(results[5], true, "Test 3.6: Third command should succeed")
-	testaux.asserteq(results[6], "value2", "Test 3.6: Third command should return value")
-
-	-- Test 3.7: Empty pipeline
-	results, err = db:pipeline({})
-	testaux.assertneq(results, nil, "Test 3.7: Empty pipeline should succeed")
-	testaux.asserteq(#results, 0, "Test 3.7: Empty pipeline should return empty results")
-
+testaux.case("Test 3: A pipeline keeps replies after a command error", function()
+	fake_server:set_handler(function(cmd, args)
+		if cmd == "GET" then
+			return "$" .. #args[2] .. "\r\n" .. args[2] .. "\r\n"
+		end
+		return "-WRONGTYPE expected a string\r\n"
+	end)
+	local db = redis.new { addr = "127.0.0.1:16379" }
+	local results = assert(db:pipeline({
+		{"GET", "first"},
+		{"STRLEN", "list"},
+		{"GET", "last"},
+	}))
+	testaux.asserteq(results, {true, "first", false, "WRONGTYPE expected a string", true, "last"},
+		"Test 3: Preserve the order and status of every reply")
 	db:close()
-	testaux.success("Test 3: Pipeline operations passed")
 end)
 
 -- Test 4: Normal operation (resilience)

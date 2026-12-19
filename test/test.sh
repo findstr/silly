@@ -265,8 +265,9 @@ stop_conformance() {
     fi
 }
 
-# ---- Build Go conformance binary (if Go is available) ----
-build_conformance
+case "$OVERRIDE_SET" in
+    ""|conformance/*) build_conformance ;;
+esac
 
 # ---- Test endless loop detection ----
 # This test verifies that the monitor thread correctly detects endless loops
@@ -452,7 +453,8 @@ fi
 echo "📂 Scanning test directory: $TEST_DIR"
 
 # POSIX-compatible sorting (works on macOS / Linux)
-# Search in test/ and test/adt/ directories for files starting with "test"
+# Start external services only through test/integration/run.sh.
+# The default run includes native tests and, when Go is available, conformance tests.
 # Exclude test.lua, testprometheus.lua (requires prometheus), testendless.lua (special handling)
 if [ -n "$OVERRIDE_SET" ]; then
     TEST_FILES="$TEST_DIR/$OVERRIDE_SET.lua"
@@ -472,31 +474,23 @@ if [ -z "$TEST_FILES" ]; then
     exit 1
 fi
 
-# ---- Filter tests based on platform ----
+# ---- Group tests for parallel runs ----
 FILTERED_TESTS=""
 SERIAL_TESTS=""  # Tests that must run serially
-SKIPPED=0
 for file in $TEST_FILES; do
     # Remove 'test/' prefix and '.lua' suffix to get the case name
     # e.g., test/adt/testqueue.lua -> adt/testqueue
     base=$(echo "$file" | sed 's|^test/||' | sed 's|\.lua$||')
     filename=$(basename "$file" .lua)
 
-    # Skip certain tests on non-Linux platforms
-    if [ "$PLATFORM" != "linux" ] && { [ "$filename" = "testmysql" ] || [ "$filename" = "testredis" ]; }; then
-        echo "⏭️  Skipping test: $base (only runs on Linux)"
-        SKIPPED=$((SKIPPED + 1))
-    else
-        # Mark tests that need serial execution (database tests, resource-sensitive tests)
-        case "$filename" in
-            testmysql|testredis)
-                SERIAL_TESTS="$SERIAL_TESTS $base"
-                ;;
-            *)
-                FILTERED_TESTS="$FILTERED_TESTS $base"
-                ;;
-        esac
-    fi
+    case "$filename" in
+        testmysql|testredis)
+            SERIAL_TESTS="$SERIAL_TESTS $base"
+            ;;
+        *)
+            FILTERED_TESTS="$FILTERED_TESTS $base"
+            ;;
+    esac
 done
 
 # ---- Check for conformance tests and start Go process ----
@@ -589,7 +583,7 @@ if [ $JOBS -eq 1 ]; then
             exit $rc
         fi
     done
-    echo "🎉 All tests passed: $PASSED/$TOTAL (skipped: $SKIPPED)"
+    echo "🎉 All tests passed: $PASSED/$TOTAL"
 
     # ---- Generate coverage report ----
     generate_coverage_report
@@ -862,7 +856,7 @@ else
         printf "${RED}🛑 Failed tests (%d/%d):${NC}%s\n" "$FAILED" "$TOTAL" "$FAILED_TESTS"
         exit 1
     else
-        printf "${GREEN}🎉 All tests passed: %d/%d${NC} (skipped: %d)\n" "$PASSED" "$TOTAL" "$SKIPPED"
+        printf "${GREEN}🎉 All tests passed: %d/%d${NC}\n" "$PASSED" "$TOTAL"
 
         # ---- Generate coverage report ----
         # Skip coverage in parallel mode to prevent .gcda file write conflicts

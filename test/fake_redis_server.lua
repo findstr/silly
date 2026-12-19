@@ -21,7 +21,7 @@ function M.new(port)
 end
 
 function M:start()
-	self.listenfd = tcp.listen {
+	self.listenfd = assert(tcp.listen {
 		addr = "127.0.0.1:" .. self.port,
 		accept = function(client)
 			self.clients[client] = true
@@ -29,7 +29,7 @@ function M:start()
 				self:handle_client(client)
 			end)
 		end
-	}
+	})
 end
 
 function M:handle_client(client)
