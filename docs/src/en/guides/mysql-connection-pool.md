@@ -46,20 +46,25 @@ Connection pooling ensures you don't exceed the server limit.
 **3. Improve Concurrency**
 
 ```lua
--- Without connection pool: Establish new connection per request (slow)
-function handle_request()
-    local db = mysql.open{...}  -- 100ms connection overhead
-    local result = db:query("SELECT * FROM users")  -- 10ms query
+local mysql = require "silly.store.mysql"
+
+local function query_once(opts, sql)
+    local db = mysql.open(opts)
+    local result, err = db:query(sql)
     db:close()
-    return result
+    return result, err
 end
 
--- With connection pool: Reuse connections (fast)
-local pool = mysql.open{...}  -- Establish once
+local db = mysql.open {
+    addr = "127.0.0.1:3306",
+    user = "app_user",
+    password = "app_password",
+    database = "mydb",
+    max_idle_conns = 5,
+}
 
-function handle_request()
-    local result = pool:query("SELECT * FROM users")  -- 10ms query
-    return result
+local function handle_request()
+    return db:query("SELECT * FROM users")
 end
 ```
 
@@ -70,7 +75,7 @@ end
 ```lua
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {
+local db = mysql.open {
     -- Connection information
     addr = "127.0.0.1:3306",
     user = "app_user",
@@ -169,7 +174,7 @@ max_lifetime = 3600000
 #### Low Load Applications (Internal Tools, Admin Dashboards)
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -191,7 +196,7 @@ local pool = mysql.open {
 #### Medium Load Applications (Small Web Services)
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -213,7 +218,7 @@ local pool = mysql.open {
 #### High Load Applications (Large API Services)
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -243,7 +248,7 @@ local pool = mysql.open {
 -- mysql> SHOW VARIABLES LIKE 'max_connections';
 -- Assume returns 151
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -259,14 +264,14 @@ local pool = mysql.open {
 
 ```lua
 -- Not recommended: Too many idle connections
-local pool = mysql.open {
+local db = mysql.open {
     max_open_conns = 100,
     max_idle_conns = 100,  -- ❌ Wastes resources
     max_idle_time = 0,     -- ❌ Never timeout
 }
 
 -- Recommended: Reasonable configuration
-local pool = mysql.open {
+local db = mysql.open {
     max_open_conns = 100,
     max_idle_conns = 20,   -- ✅ Keep reasonable amount
     max_idle_time = 300000, -- ✅ 5 minute timeout
@@ -292,7 +297,7 @@ local config = {
 -- Switch configuration based on time or load
 local current_config = is_peak_hour() and config.high_traffic or config.low_traffic
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -352,27 +357,27 @@ local silly = require "silly"
 local task = require "silly.task"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "root",
     password = "root",
     max_open_conns = 10,
 }
 
-task.fork(function()
-    -- ❌ Wrong example: Transaction connection not closed
-    local tx = pool:begin()
-    tx:query("SELECT 1")
-    -- Forgot to call tx:close() or tx:commit()
-    -- Connection leak!
-end)
+local function check_connection(db)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
+    end
+    return conn:ping()
+end
 
 task.fork(function()
-    -- ✅ Correct example: Use <close> for automatic management
-    local tx<close> = pool:begin()
-    tx:query("SELECT 1")
-    tx:commit()
-    -- tx automatically closed, connection returned to pool
+    local ok, err = check_connection(db)
+    if not ok then
+        print(err.message)
+    end
+    db:close()
 end)
 ```
 
@@ -383,7 +388,7 @@ end)
 -- MySQL max_connections = 151
 -- Each instance at most: 151 / 5 = 30
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -409,7 +414,7 @@ local task = require "silly.task"
 local time = require "silly.time"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "root",
     password = "root",
@@ -419,7 +424,7 @@ local pool = mysql.open {
 -- Periodically check connection count
 task.fork(function()
     while true do
-        local res = pool:query("SHOW PROCESSLIST")
+        local res = db:query("SHOW PROCESSLIST")
         local conn_count = #res
         print(string.format("[%s] Active connections: %d",
             os.date("%Y-%m-%d %H:%M:%S"), conn_count))
@@ -434,33 +439,23 @@ task.fork(function()
 end)
 ```
 
-**Method 2: Track Transaction Connections**
+**Method 2. Trace checkouts and returns by connection ID**
 
 ```lua
-local transaction_counter = 0
-
--- Wrap pool:begin()
-local original_begin = pool.begin
-
-function pool:begin()
-    local tx, err = original_begin(self)
-    if not tx then
+local id
+do
+    local conn<close>, err = db:acquire()
+    if not conn then
         return nil, err
     end
-
-    transaction_counter = transaction_counter + 1
-    local tx_id = transaction_counter
-    print(string.format("Transaction #%d started", tx_id))
-
-    -- Wrap tx:close()
-    local original_close = tx.close
-    function tx:close()
-        print(string.format("Transaction #%d ended", tx_id))
-        return original_close(self)
+    id = conn.connection_id
+    print("Acquired connection", id)
+    local rows, err = conn:query("SELECT 1")
+    if not rows then
+        return nil, err
     end
-
-    return tx, err
 end
+print("Released connection", id)
 ```
 
 #### Prevention Measures
@@ -468,38 +463,41 @@ end
 **1. Always Use `<close>` Marker**
 
 ```lua
--- ✅ Recommended
-task.fork(function()
-    local tx<close> = pool:begin()
-    -- tx will be automatically closed regardless of errors
-    tx:query("UPDATE users SET age = 30 WHERE id = 1")
-    tx:commit()
-end)
+local function find_user(db, id)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
+    end
+    return conn:query("SELECT * FROM users WHERE id = ?", id)
+end
 ```
 
-**2. Use pcall for Protection**
+**2. Check return values inside transactions**
+
+If a query fails, return its error. When the function returns, `<close>` rolls back an unfinished transaction and releases the connection.
 
 ```lua
-task.fork(function()
-    local tx<close> = pool:begin()
-
-    local ok, err = pcall(function()
-        tx:query("UPDATE users SET age = 30 WHERE id = 1")
-        tx:query("UPDATE accounts SET balance = 100 WHERE user_id = 1")
-        tx:commit()
-    end)
-
-    if not ok then
-        print("Transaction failed:", err)
-        tx:rollback()
+local function update_user(db, id, age)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
-end)
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    ok, err = conn:query("UPDATE users SET age = ? WHERE id = ?", age, id)
+    if not ok then
+        return nil, err
+    end
+    return conn:commit()
+end
 ```
 
 **3. Set Timeouts**
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -538,35 +536,23 @@ SET GLOBAL interactive_timeout = 28800;
 **Solution 2: Use ping to Detect Connection**
 
 ```lua
-local silly = require "silly"
-local task = require "silly.task"
-local mysql = require "silly.store.mysql"
-
-local pool = mysql.open {
-    addr = "127.0.0.1:3306",
-    user = "root",
-    password = "root",
-}
-
--- Ping before query
-task.fork(function()
-    local ok, err = pool:ping()
-    if not ok then
-        print("Connection lost:", err.message)
-        -- Recreate connection pool
-        pool:close()
-        pool = mysql.open {...}
+local function query_after_ping(db, sql, ...)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
-
-    -- Execute query
-    local res = pool:query("SELECT * FROM users")
-end)
+    local ok, err = conn:ping()
+    if not ok then
+        return nil, err
+    end
+    return conn:query(sql, ...)
+end
 ```
 
 **Solution 3: Set Reasonable Connection Lifetime**
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -582,7 +568,8 @@ local pool = mysql.open {
 #### Implement Auto-Reconnect
 
 ```lua
-local silly = require "silly"
+local task = require "silly.task"
+local time = require "silly.time"
 local mysql = require "silly.store.mysql"
 
 local DBPool = {}
@@ -591,7 +578,7 @@ DBPool.__index = DBPool
 function DBPool.new(config)
     local self = setmetatable({}, DBPool)
     self.config = config
-    self.pool = mysql.open(config)
+    self.db = mysql.open(config)
     self.reconnect_attempts = 0
     self.max_reconnect_attempts = 5
     return self
@@ -602,7 +589,7 @@ function DBPool:query(sql, ...)
     local retry_delay = 1000  -- 1 second
 
     for attempt = 1, max_retries do
-        local res, err = self.pool:query(sql, ...)
+        local res, err = self.db:query(sql, ...)
 
         if res then
             -- Success, reset reconnect counter
@@ -642,30 +629,18 @@ function DBPool:reconnect()
     end
 
     -- Close old connection pool
-    pcall(function()
-        self.pool:close()
-    end)
-
-    -- Create new connection pool
-    local ok, err = pcall(function()
-        self.pool = mysql.open(self.config)
-        local res, err = self.pool:ping()
-        if not res then
-            error(err.message)
-        end
-    end)
-
-    if ok then
-        print("✅ Reconnect successful")
-        return true
-    else
-        print("❌ Reconnect failed:", err)
+    self.db:close()
+    self.db = mysql.open(self.config)
+    local ok, err = self.db:ping()
+    if not ok then
+        print(err.message)
         return false
     end
+    return true
 end
 
 function DBPool:close()
-    self.pool:close()
+    self.db:close()
 end
 
 local db = DBPool.new {
@@ -695,11 +670,10 @@ end)
 #### Create Connection Pool at Application Startup
 
 ```lua
-local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
 -- Global connection pool (created at application startup)
-local DB = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -708,20 +682,7 @@ local DB = mysql.open {
     max_idle_conns = 5,
 }
 
--- Export interface
-return {
-    query = function(sql, ...)
-        return DB:query(sql, ...)
-    end,
-
-    begin = function()
-        return DB:begin()
-    end,
-
-    close = function()
-        DB:close()
-    end,
-}
+return db
 ```
 
 #### Graceful Shutdown at Application Exit
@@ -731,14 +692,14 @@ local silly = require "silly"
 local signal = require "silly.signal"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 -- Listen for exit signal
 signal.signal("INT", function()
     print("Exit signal received, shutting down...")
 
     -- Close connection pool
-    pool:close()
+    db:close()
     print("Connection pool closed")
 
     -- Exit application
@@ -753,73 +714,57 @@ print("Application started, press Ctrl+C to exit")
 #### Use `<close>` for Automatic Management
 
 ```lua
-local silly = require "silly"
-local task = require "silly.task"
-local mysql = require "silly.store.mysql"
-
-local pool = mysql.open {...}
-
-task.fork(function()
-    -- Use <close> to ensure transaction connection is closed
-    local tx<close> = pool:begin()
-
-    -- Execute operations
-    tx:query("UPDATE accounts SET balance = balance - 100 WHERE id = 1")
-    tx:query("UPDATE accounts SET balance = balance + 100 WHERE id = 2")
-
-    -- Commit transaction
-    local ok, err = tx:commit()
-    if not ok then
-        print("Commit failed:", err.message)
-        tx:rollback()
+local function add_credit(db, id, amount)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
-
-    -- tx automatically closed
-end)
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    ok, err = conn:query("UPDATE accounts SET balance = balance + ? WHERE id = ?", amount, id)
+    if not ok then
+        return nil, err
+    end
+    return conn:commit()
+end
 ```
 
 #### Transaction Error Handling
 
+Use the same connection for both updates. Check that each update affects one row before committing.
+
 ```lua
-local function transfer(from_id, to_id, amount)
-    local tx<close>, err = pool:begin()
-    if not tx then
-        return nil, "Cannot begin transaction: " .. err.message
-    end
-
-    -- Use pcall to catch all errors
-    local ok, err = pcall(function()
-        -- Debit
-        local res, err = tx:query(
-            "UPDATE accounts SET balance = balance - ? WHERE id = ?",
-            amount, from_id
-        )
-        if not res then
-            error(err.message)
-        end
-
-        -- Credit
-        res, err = tx:query(
-            "UPDATE accounts SET balance = balance + ? WHERE id = ?",
-            amount, to_id
-        )
-        if not res then
-            error(err.message)
-        end
-
-        -- Commit
-        res, err = tx:commit()
-        if not res then
-            error(err.message)
-        end
-    end)
-
-    if not ok then
-        tx:rollback()
+local function transfer(db, from_id, to_id, amount)
+    local conn<close>, err = db:acquire()
+    if not conn then
         return nil, err
     end
-
-    return true
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    local debit, err = conn:query(
+        "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
+        amount, from_id, amount
+    )
+    if not debit then
+        return nil, err
+    end
+    if debit.affected_rows ~= 1 then
+        return nil, {message = "Cannot debit the source account"}
+    end
+    local credit, err = conn:query(
+        "UPDATE accounts SET balance = balance + ? WHERE id = ?", amount, to_id
+    )
+    if not credit then
+        return nil, err
+    end
+    if credit.affected_rows ~= 1 then
+        return nil, {message = "Cannot credit the destination account"}
+    end
+    return conn:commit()
 end
 ```
 
@@ -830,41 +775,44 @@ Long transactions occupy connections, causing other requests to wait.
 #### Problem Example
 
 ```lua
--- ❌ Wrong: Long transaction
-task.fork(function()
-    local tx<close> = pool:begin()
-
-    -- Many queries (occupies connection for long time)
-    for i = 1, 10000 do
-        tx:query("INSERT INTO logs VALUES (?, ?)", i, "log message")
+local function insert_logs(db, first, last)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    for id = first, last do
+        ok, err = conn:query("INSERT INTO logs VALUES (?, ?)", id, "log message")
+        if not ok then
+            return nil, err
+        end
+    end
+    return conn:commit()
+end
 
-    tx:commit()
-end)
+local ok, err = insert_logs(db, 1, 10000)
+if not ok then
+    return nil, err
+end
 ```
 
 #### Improvement Solutions
 
 **Solution 1: Batch Processing**
 
+Each call to `insert_logs` returns its connection before the next batch begins.
+
 ```lua
--- ✅ Correct: Batch processing
-task.fork(function()
-    local batch_size = 100
-
-    for batch = 1, 100 do
-        local tx<close> = pool:begin()
-
-        -- Process 100 items per batch
-        for i = 1, batch_size do
-            local id = (batch - 1) * batch_size + i
-            tx:query("INSERT INTO logs VALUES (?, ?)", id, "log message")
-        end
-
-        tx:commit()
-        -- Release connection for other requests
+local batch_size = 100
+for first = 1, 10000, batch_size do
+    local ok, err = insert_logs(db, first, first + batch_size - 1)
+    if not ok then
+        return nil, err
     end
-end)
+end
 ```
 
 **Solution 2: Bulk Insert**
@@ -878,7 +826,7 @@ task.fork(function()
     end
 
     -- Single SQL to insert all data
-    pool:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
+    db:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
 end)
 ```
 
@@ -890,7 +838,7 @@ Establish connections in advance at application startup to avoid slow first requ
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -906,7 +854,7 @@ local function warmup_pool(count)
     local tasks = {}
     for i = 1, count do
         table.insert(tasks, task.fork(function()
-            local ok, err = pool:ping()
+            local ok, err = db:ping()
             if ok then
                 print(string.format("Connection #%d ready", i))
             else
@@ -939,12 +887,12 @@ Monitor MySQL active connections in real-time.
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 -- Monitor active connections
 task.fork(function()
     while true do
-        local res = pool:query([[
+        local res = db:query([[
             SELECT COUNT(*) as count
             FROM information_schema.PROCESSLIST
             WHERE User = 'app_user'
@@ -971,12 +919,12 @@ end)
 Monitor time spent waiting for connections.
 
 ```lua
-local function timed_query(pool, sql, ...)
+local function timed_query(db, sql, ...)
     local wait_start = silly.time.now()
 
     -- Execute query (may need to wait for connection)
     local query_start = silly.time.now()
-    local res, err = pool:query(sql, ...)
+    local res, err = db:query(sql, ...)
     local query_end = silly.time.now()
 
     local wait_time = query_start - wait_start
@@ -997,7 +945,7 @@ end
 
 -- Usage
 task.fork(function()
-    local res, err = timed_query(pool, "SELECT * FROM users WHERE id = ?", 1)
+    local res, err = timed_query(db, "SELECT * FROM users WHERE id = ?", 1)
 end)
 ```
 
@@ -1012,10 +960,10 @@ local stats = {
     error = 0,
 }
 
-local function tracked_query(pool, sql, ...)
+local function tracked_query(db, sql, ...)
     stats.total = stats.total + 1
 
-    local res, err = pool:query(sql, ...)
+    local res, err = db:query(sql, ...)
 
     if res then
         stats.success = stats.success + 1
@@ -1058,7 +1006,7 @@ end)
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 local metrics = {
     queries = {total = 0, success = 0, error = 0},
@@ -1070,7 +1018,7 @@ local metrics = {
 local function monitored_query(sql, ...)
     local wait_start = silly.time.now()
     local query_start = silly.time.now()
-    local res, err = pool:query(sql, ...)
+    local res, err = db:query(sql, ...)
     local query_end = silly.time.now()
 
     -- Record metrics
@@ -1179,7 +1127,7 @@ max_open_conns = (500 × 100) ÷ 1000 × 1.5 = 75
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 -- Test query performance
 local function benchmark()
@@ -1187,7 +1135,7 @@ local function benchmark()
     local start = silly.time.now()
 
     for i = 1, total_queries do
-        pool:query("SELECT * FROM users WHERE id = ?", i % 100)
+        db:query("SELECT * FROM users WHERE id = ?", i % 100)
     end
 
     local elapsed = silly.time.now() - start
@@ -1212,7 +1160,7 @@ benchmark()
 ```lua
 -- ❌ Slow: Insert one by one
 for i = 1, 1000 do
-    pool:query("INSERT INTO logs VALUES (?, ?)", i, "message")
+    db:query("INSERT INTO logs VALUES (?, ?)", i, "message")
 end
 
 -- ✅ Fast: Batch insert
@@ -1220,7 +1168,7 @@ local values = {}
 for i = 1, 1000 do
     table.insert(values, string.format("(%d, 'message')", i))
 end
-pool:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
+db:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
 ```
 
 #### Batch Query (IN Clause)
@@ -1229,7 +1177,7 @@ pool:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
 -- ❌ Slow: Query one by one
 local users = {}
 for _, id in ipairs(user_ids) do
-    local res = pool:query("SELECT * FROM users WHERE id = ?", id)
+    local res = db:query("SELECT * FROM users WHERE id = ?", id)
     if res and #res > 0 then
         table.insert(users, res[1])
     end
@@ -1237,28 +1185,29 @@ end
 
 -- ✅ Fast: Batch query
 local ids = table.concat(user_ids, ",")
-local users = pool:query("SELECT * FROM users WHERE id IN (" .. ids .. ")")
+local users = db:query("SELECT * FROM users WHERE id IN (" .. ids .. ")")
 ```
 
 ### 3. Prepared Statement Caching
 
-Silly automatically caches prepared statements, reusing the same SQL.
+The statement cache belongs to a physical connection. Check out one connection to reuse a statement across a series of queries.
 
 ```lua
-local silly = require "silly"
-local mysql = require "silly.store.mysql"
-
-local pool = mysql.open {...}
-
-task.fork(function()
-    -- First execution: Prepare statement
-    pool:query("SELECT * FROM users WHERE id = ?", 1)
-
-    -- Subsequent executions: Reuse prepared statement (faster)
-    for i = 2, 1000 do
-        pool:query("SELECT * FROM users WHERE id = ?", i)
+local function lookup_users(db, ids)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
-end)
+    local users = {}
+    for _, id in ipairs(ids) do
+        local rows, err = conn:query("SELECT * FROM users WHERE id = ?", id)
+        if not rows then
+            return nil, err
+        end
+        users[id] = rows[1]
+    end
+    return users, nil
+end
 ```
 
 **Optimization Recommendations**:
@@ -1268,10 +1217,10 @@ end)
 
 ```lua
 -- ❌ Not recommended: Cannot reuse prepared statement
-pool:query("SELECT * FROM users WHERE id = " .. id)
+db:query("SELECT * FROM users WHERE id = " .. id)
 
 -- ✅ Recommended: Reuse prepared statement
-pool:query("SELECT * FROM users WHERE id = ?", id)
+db:query("SELECT * FROM users WHERE id = ?", id)
 ```
 
 ### 4. Index Optimization
@@ -1282,12 +1231,12 @@ Ensure queries use indexes.
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 -- Use EXPLAIN to analyze query
 task.fork(function()
     local sql = "SELECT * FROM users WHERE email = ?"
-    local res = pool:query("EXPLAIN " .. sql, "user@example.com")
+    local res = db:query("EXPLAIN " .. sql, "user@example.com")
 
     print("Query analysis:")
     for _, row in ipairs(res) do

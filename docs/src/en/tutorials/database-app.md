@@ -156,7 +156,7 @@ end)
 ```
 
 **Key Points**:
-- `mysql.open()` creates a connection pool (does not connect immediately)
+- `mysql.open()` returns a database client (`db`) that coroutines can share. It opens connections on demand.
 - Actual connection is established on first query
 - `db:ping()` is used to validate connection
 - All database operations must be executed in coroutines (use `task.fork()` to create coroutines)
@@ -913,49 +913,53 @@ For operations requiring consistency guarantees, use transactions:
 ```lua
 -- Transfer example
 function transfer(from_id, to_id, amount)
-    local tx<close>, err = db:begin()
-    if not tx then
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, "Cannot acquire connection (" .. err.message .. ")"
+    end
+    local started, err = conn:begin()
+    if not started then
         return nil, "Cannot begin transaction: " .. err.message
     end
 
     -- Check balance
-    local res, err = tx:query(
+    local res, err = conn:query(
         "SELECT balance FROM accounts WHERE id = ?",
         from_id
     )
     if not res or #res == 0 then
-        tx:rollback()
+        conn:rollback()
         return nil, "Account not found"
     end
 
     local balance = tonumber(res[1].balance)
     if balance < amount then
-        tx:rollback()
+        conn:rollback()
         return nil, "Insufficient balance"
     end
 
     -- Deduct
-    local ok, err = tx:query(
+    local ok, err = conn:query(
         "UPDATE accounts SET balance = balance - ? WHERE id = ?",
         amount, from_id
     )
     if not ok then
-        tx:rollback()
+        conn:rollback()
         return nil, "Deduction failed: " .. err.message
     end
 
     -- Credit
-    ok, err = tx:query(
+    ok, err = conn:query(
         "UPDATE accounts SET balance = balance + ? WHERE id = ?",
         amount, to_id
     )
     if not ok then
-        tx:rollback()
+        conn:rollback()
         return nil, "Credit failed: " .. err.message
     end
 
     -- Commit transaction
-    ok, err = tx:commit()
+    ok, err = conn:commit()
     if not ok then
         return nil, "Commit failed: " .. err.message
     end
@@ -965,9 +969,9 @@ end
 ```
 
 **Key Points**:
-- Use `<close>` marker to automatically manage transaction lifecycle
-- Call `tx:rollback()` on any error
-- Must call `tx:commit()` on success
+- Acquire one connection with `db:acquire()` and use `conn:query()` for every statement in the transaction.
+- `conn:commit()` and `conn:rollback()` end the transaction. The current coroutine keeps the connection.
+- `<close>` releases the connection on function exit and rolls back unfinished work on a normal return.
 
 ### Caching Strategies
 
@@ -1096,25 +1100,29 @@ Implement batch user creation:
 
 ```lua
 function User.batch_create(users)
-    local tx<close>, err = db:begin()
-    if not tx then
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, "Cannot acquire connection (" .. err.message .. ")"
+    end
+    local started, err = conn:begin()
+    if not started then
         return nil, "Cannot begin transaction"
     end
 
     local ids = {}
     for _, user in ipairs(users) do
-        local res, err = tx:query(
+        local res, err = conn:query(
             "INSERT INTO users (name, email, age) VALUES (?, ?, ?)",
             user.name, user.email, user.age
         )
         if not res then
-            tx:rollback()
+            conn:rollback()
             return nil, "Insert failed: " .. err.message
         end
         table.insert(ids, res.last_insert_id)
     end
 
-    local ok, err = tx:commit()
+    local ok, err = conn:commit()
     if not ok then
         return nil, "Commit failed: " .. err.message
     end
