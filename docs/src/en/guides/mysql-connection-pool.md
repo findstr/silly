@@ -83,7 +83,7 @@ local pool = mysql.open {
     max_idle_conns = 5,     -- Maximum idle connections (0 = unlimited)
     max_idle_time = 600,    -- Idle connection timeout (seconds, 0 = no timeout)
     max_lifetime = 3600,    -- Maximum connection lifetime (seconds, 0 = unlimited)
-    max_packet_size = 1024 * 1024,  -- Maximum packet size (bytes)
+    max_packet_size = 64 * 1024 * 1024,  -- Maximum incoming logical packet size in bytes (default 64 MiB)
 }
 ```
 
