@@ -256,7 +256,7 @@ Starts a transaction (asynchronous).
 - **Async**: Suspends coroutine until transaction begins
 - **Note**:
   - The returned connection object must be manually closed (use `conn:close()` or `<close>` marker)
-  - Uncommitted or rolled back transactions will automatically rollback when closed
+  - Only one coroutine may use the transaction at a time. Finish each operation before starting another or closing the handle.
 - **Example**:
 
 ```lua validate
@@ -498,9 +498,9 @@ Closes transaction connection and returns it to the connection pool.
 - **Parameters**: None
 - **Returns**: None
 - **Note**:
-  - If transaction is not committed or rolled back, it will automatically rollback
+  - Normal closure rolls back an unfinished transaction. When `<close>` runs during error handling, the driver discards the connection without waiting for a rollback response.
+  - Repeated calls are safe. After closing, the handle cannot issue queries or affect a later transaction that reuses the connection
   - Connection is returned to pool or released
-  - Connection object cannot be used after closing
 - **Example**:
 
 ```lua validate
