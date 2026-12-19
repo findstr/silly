@@ -156,7 +156,7 @@ end)
 ```
 
 **关键点**：
-- `mysql.open()` 创建连接池（不会立即连接）
+- `mysql.open()` 返回可在协程间共享的数据库客户端 `db`，内部按需建立连接。
 - 首次查询时才会建立实际连接
 - `db:ping()` 用于验证连接是否有效
 - 所有数据库操作必须在协程中执行（使用 `task.fork()` 创建协程）
@@ -913,49 +913,53 @@ local db = mysql.open {
 ```lua
 -- 转账示例
 function transfer(from_id, to_id, amount)
-    local tx<close>, err = db:begin()
-    if not tx then
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, "无法获取连接 (" .. err.message .. ")"
+    end
+    local started, err = conn:begin()
+    if not started then
         return nil, "无法开始事务: " .. err.message
     end
 
     -- 检查余额
-    local res, err = tx:query(
+    local res, err = conn:query(
         "SELECT balance FROM accounts WHERE id = ?",
         from_id
     )
     if not res or #res == 0 then
-        tx:rollback()
+        conn:rollback()
         return nil, "账户不存在"
     end
 
     local balance = tonumber(res[1].balance)
     if balance < amount then
-        tx:rollback()
+        conn:rollback()
         return nil, "余额不足"
     end
 
     -- 扣款
-    local ok, err = tx:query(
+    local ok, err = conn:query(
         "UPDATE accounts SET balance = balance - ? WHERE id = ?",
         amount, from_id
     )
     if not ok then
-        tx:rollback()
+        conn:rollback()
         return nil, "扣款失败: " .. err.message
     end
 
     -- 到账
-    ok, err = tx:query(
+    ok, err = conn:query(
         "UPDATE accounts SET balance = balance + ? WHERE id = ?",
         amount, to_id
     )
     if not ok then
-        tx:rollback()
+        conn:rollback()
         return nil, "到账失败: " .. err.message
     end
 
     -- 提交事务
-    ok, err = tx:commit()
+    ok, err = conn:commit()
     if not ok then
         return nil, "提交失败: " .. err.message
     end
@@ -965,9 +969,9 @@ end
 ```
 
 **关键点**：
-- 使用 `<close>` 标记自动管理事务生命周期
-- 任何错误都要调用 `tx:rollback()`
-- 成功后必须调用 `tx:commit()`
+- 用 `db:acquire()` 借出连接，事务中的语句都使用 `conn:query()`。
+- 调用 `conn:commit()` 或 `conn:rollback()` 只会结束事务，连接仍由当前协程持有。
+- `<close>` 在函数退出时归还连接，并在正常返回时回滚未完成的事务。
 
 ### 缓存策略
 
@@ -1096,25 +1100,29 @@ end
 
 ```lua
 function User.batch_create(users)
-    local tx<close>, err = db:begin()
-    if not tx then
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, "无法获取连接 (" .. err.message .. ")"
+    end
+    local started, err = conn:begin()
+    if not started then
         return nil, "无法开始事务"
     end
 
     local ids = {}
     for _, user in ipairs(users) do
-        local res, err = tx:query(
+        local res, err = conn:query(
             "INSERT INTO users (name, email, age) VALUES (?, ?, ?)",
             user.name, user.email, user.age
         )
         if not res then
-            tx:rollback()
+            conn:rollback()
             return nil, "插入失败: " .. err.message
         end
         table.insert(ids, res.last_insert_id)
     end
 
-    local ok, err = tx:commit()
+    local ok, err = conn:commit()
     if not ok then
         return nil, "提交失败: " .. err.message
     end

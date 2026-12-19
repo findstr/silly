@@ -451,21 +451,21 @@ end)
 
 -- Test 8: create `test` database
 testaux.case("Test 8: create `test` database", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
 	}
-	local res, err = pool:query("DROP DATABASE IF EXISTS test")
+	local res, err = db:query("DROP DATABASE IF EXISTS test")
 	testaux.assertneq(res, nil, "Test 8.1: drop `test` database." .. (err and err.message or ""))
-	local res, err = pool:query("CREATE DATABASE IF NOT EXISTS test")
+	local res, err = db:query("CREATE DATABASE IF NOT EXISTS test")
 	testaux.assertneq(res, nil, "Test 8.2: create `test` database")
-	pool:close()
+	db:close()
 end)
 
 -- Test 9: Basic connection tests
 testaux.case("Test 9: Basic connection tests", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -475,12 +475,12 @@ testaux.case("Test 9: Basic connection tests", function()
 	}
 
 	-- Test basic query
-	local res, err = pool:query("SELECT 1+1 as result")
+	local res, err = db:query("SELECT 1+1 as result")
 	assert(res, err)
 	testaux.asserteq(res[1].result, 2, "Test 9.1: Basic query should return 2")
 
 	-- Test invalid SQL handling
-	res, err = pool:query("SELECT * FROM non_existent_table")
+	res, err = db:query("SELECT * FROM non_existent_table")
 	assert(err)
 	testaux.asserteq(err.message:find("doesn't exist") ~= nil, true, "Test 9.2: Should handle invalid table name")
 
@@ -489,26 +489,26 @@ testaux.case("Test 9: Basic connection tests", function()
 	local wg  = wg.new()
 	for i=1,5 do
 		wg:fork(function()
-			local res, err = pool:query("SELECT SLEEP(0.1)")
+			local res, err = db:query("SELECT SLEEP(0.1)")
 			assert(res, err)
 			queries[#queries+1] = res
 		end)
 	end
 	wg:wait()
 	testaux.asserteq(#queries, 5, "Test 9.3: Should complete all concurrent queries")
-	pool:close()
+	db:close()
 end)
 
 
 -- Test 10: invalid authentication
 testaux.case("Test 10: invalid authentication", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "invalid_user",
 		password = "wrong_pass",
 	}
-	local res, err = pool:ping()
-	pool:close()
+	local res, err = db:ping()
+	db:close()
 	assert(err)
 	testaux.asserteq(res, nil, "Test 10: Should handle invalid credentials")
 	testaux.asserteq(err.message:find("Access denied") ~= nil, true, "Test 10: Should handle invalid credentials")
@@ -516,23 +516,23 @@ end)
 
 -- Test 11: Connection timeout
 testaux.case("Test 11: Connection timeout", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:0001", -- Invalid address
 		connect_timeout = 1,
 		user = "root",
 		password = "root",
 	}
-	local res, err = pool:ping()
+	local res, err = db:ping()
 	assert(err)
 	local errno = require "silly.errno"
 	local f = err.message:find(errno.CONNREFUSED, 1, true) or err.message:find(errno.TIMEDOUT, 1, true)
 	testaux.asserteq(f ~= nil, true, "Test 11: Should handle connection timeout:" .. err.message)
-	pool:close()
+	db:close()
 end)
 
 -- Test 12: Connection pool lifecycle tests
 testaux.case("Test 12: Connection pool lifecycle tests", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -542,24 +542,24 @@ testaux.case("Test 12: Connection pool lifecycle tests", function()
 	}
 
 	-- Test idle connection reuse
-	pool:query("SELECT 1") -- Create initial connection
-	testaux.asserteq(#pool.conns_idle, 1, "Test 12.1: Should return connection to pool after query")
+	db:query("SELECT 1") -- Create initial connection
+	testaux.asserteq(#db.idle_sessions, 1, "Test 12.1: Should return connection to pool after query")
 
 	-- Test idle timeout
 	time.sleep(2500)
-	testaux.asserteq(#pool.conns_idle, 0, "Test 12.2: Should clean up idle connections after timeout")
+	testaux.asserteq(#db.idle_sessions, 0, "Test 12.2: Should clean up idle connections after timeout")
 
 	-- Test max lifetime
-	pool:query("SELECT 1") -- Create new connection
+	db:query("SELECT 1") -- Create new connection
 	time.sleep(4000)
-	local res, err = pool:query("SELECT 1")
+	local res, err = db:query("SELECT 1")
 	testaux.asserteq(not err, true, "Test 12.3: Should automatically renew expired connections")
-	pool:close()
+	db:close()
 end)
 
 -- Test 13: Concurrency stress test
 testaux.case("Test 13: Concurrency stress test", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -570,7 +570,7 @@ testaux.case("Test 13: Concurrency stress test", function()
 	local queries = {}
 	for i=1,concurrent do
 		wg:fork(function()
-			local res, err = pool:query("SELECT SLEEP(0.2)")
+			local res, err = db:query("SELECT SLEEP(0.2)")
 			assert(res, err)
 			queries[#queries+1] = res
 		end)
@@ -581,12 +581,12 @@ testaux.case("Test 13: Concurrency stress test", function()
 
 	testaux.asserteq(#queries, concurrent, "Test 13: Should complete all concurrent requests")
 	testaux.asserteq(duration >= 0.4 * 1000, true, "Test 13: Should throttle connections (max_open_conns=3 for 5 requests)")
-	pool:close()
+	db:close()
 end)
 
 -- Test 14: Prepared statement tests
 testaux.case("Test 14: Prepared statement tests", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -596,11 +596,11 @@ testaux.case("Test 14: Prepared statement tests", function()
 	}
 
 	-- Get connection
-	local res, err = pool:query("SELECT 1")
+	local res, err = db:query("SELECT 1")
 	testaux.assertneq(res, nil, "Test 14.1: Should get connection")
 
 	-- Create temp table
-	local res, err = pool:query([[
+	local res, err = db:query([[
 		CREATE TEMPORARY TABLE test_users (
 			id INT PRIMARY KEY,
 			name VARCHAR(50)
@@ -609,24 +609,24 @@ testaux.case("Test 14: Prepared statement tests", function()
 	testaux.asserteq(not err, true, "Test 14.2: Should create temp table")
 
 	-- Parameterized query
-	res, err = pool:query("INSERT INTO test_users VALUES (?, ?)", 1, "Alice")
+	res, err = db:query("INSERT INTO test_users VALUES (?, ?)", 1, "Alice")
 	assert(res, err)
 	testaux.asserteq(res.affected_rows, 1, "Test 14.3: Should insert data with prepared statement")
 
-	res, err = pool:query("SELECT name FROM test_users WHERE id = ?", 1)
+	res, err = db:query("SELECT name FROM test_users WHERE id = ?", 1)
 	assert(res, err)
 	testaux.asserteq(res[1].name, "Alice", "Test 14.4: Should retrieve data with prepared statement")
 
 	-- Explicitly clean up connection
-	pool:query("DROP TEMPORARY TABLE test_users")
-	pool:close()
+	db:query("DROP TEMPORARY TABLE test_users")
+	db:close()
 end)
 
 -- Test 15 uses the protocol peer below.
 
 -- Test 16: test mysql query table field
 testaux.case("Test 16: test mysql query table field", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -635,26 +635,26 @@ testaux.case("Test 16: test mysql query table field", function()
 		max_open_conns = 1,
 	}
 
-	local res, err = pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS test_users (id INT PRIMARY KEY, name VARCHAR(50))")
+	local res, err = db:query("CREATE TEMPORARY TABLE IF NOT EXISTS test_users (id INT PRIMARY KEY, name VARCHAR(50))")
 	testaux.assertneq(res, nil, "Test 16: Should create table")
 
-	local res, err = pool:query("INSERT INTO test_users VALUES (1, 'Alice')")
+	local res, err = db:query("INSERT INTO test_users VALUES (1, 'Alice')")
 	assert(res, err)
 	testaux.asserteq(res.affected_rows, 1, "Test 16: Should insert 1 row")
 
-	local res, err = pool:query("INSERT INTO test_users VALUES (2, 'Bob')")
+	local res, err = db:query("INSERT INTO test_users VALUES (2, 'Bob')")
 	testaux.assertneq(res, nil, "Test 16: Should insert data")
 
-	local res, err = pool:query("SELECT * FROM test_users")
+	local res, err = db:query("SELECT * FROM test_users")
 	testaux.assertneq(res, nil, "Test 16: Should return data")
 	testaux.asserteq(#res, 2, "Test 16: Should return 1 row")
-	pool:close()
+	db:close()
 end)
 
 
 -- Test 17: Insert and retrieve large field values (1024 bytes)
 testaux.case("Test 17: Insert and retrieve large field values (1024 bytes)", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -663,30 +663,30 @@ testaux.case("Test 17: Insert and retrieve large field values (1024 bytes)", fun
 		max_open_conns = 1,
 	}
 
-	local res, err = pool:query([[
+	local res, err = db:query([[
 		CREATE TEMPORARY TABLE IF NOT EXISTS big_data_test
 		(id INT PRIMARY KEY, data VARCHAR(1024))
 	]])
 	testaux.assertneq(res, nil, "Test 17: Should create table")
 
 	local big_data = string.rep("D", 1024)
-	local res, err = pool:query("INSERT INTO big_data_test VALUES (1, ?)", big_data)
+	local res, err = db:query("INSERT INTO big_data_test VALUES (1, ?)", big_data)
 	testaux.assertneq(res, nil, "Test 17.1: Should insert big data")
 	assert(res)
 	testaux.asserteq(res.affected_rows, 1, "Test 17.2: Should affect 1 row")
 
-	local res, err = pool:query("SELECT data FROM big_data_test WHERE id = 1")
+	local res, err = db:query("SELECT data FROM big_data_test WHERE id = 1")
 	testaux.assertneq(res, nil, "Test 17.3: Should retrieve big data")
 	assert(res)
 	testaux.asserteq(#res[1].data, 1024, "Test 17.4: Should maintain data length")
 
-	pool:close()
+	db:close()
 end)
 
 
 -- Test 18: Handle very large field values (65536 bytes)
 testaux.case("Test 18: Handle very large field values (65536 bytes)", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -695,23 +695,23 @@ testaux.case("Test 18: Handle very large field values (65536 bytes)", function()
 		max_open_conns = 1,
 	}
 
-	local res, err = pool:query([[
+	local res, err = db:query([[
 		CREATE TEMPORARY TABLE IF NOT EXISTS huge_data_test
 		(id INT PRIMARY KEY, data TEXT(65540))
 	]])
 	testaux.assertneq(res, nil, "Test 18: Should create table")
 
 	local huge_data = string.rep("F", 65536)
-	local res, err = pool:query("INSERT INTO huge_data_test VALUES (1, ?)", huge_data)
+	local res, err = db:query("INSERT INTO huge_data_test VALUES (1, ?)", huge_data)
 	testaux.assertneq(res, nil, "Test 18.1: Should insert huge data")
 	assert(res)
 	testaux.asserteq(res.affected_rows, 1, "Test 18.2: Should affect 1 row")
-	pool:close()
+	db:close()
 end)
 
 -- Test 19: Verify OK packet message contains changed rows info
 testaux.case("Test 19: Verify OK packet message contains changed rows info", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -731,7 +731,7 @@ testaux.case("Test 19: Verify OK packet message contains changed rows info", fun
 
 	local res, err
 	for i, stm in ipairs(statements) do
-		res, err = pool:query(stm)
+		res, err = db:query(stm)
 		testaux.assertneq(res, nil, "Test 19: Should get connection")
 		assert(res)
 		if i == 4 then
@@ -739,13 +739,13 @@ testaux.case("Test 19: Verify OK packet message contains changed rows info", fun
 			testaux.assertcontains(res.message, "Changed: 1", "Test 19.2: Changed-row count is preserved")
 		end
 	end
-	pool:close()
+	db:close()
 end)
 
 
 -- Test 20: Handle null string values
 testaux.case("Test 20: Handle null string values", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -754,29 +754,29 @@ testaux.case("Test 20: Handle null string values", function()
 		max_open_conns = 1,
 	}
 
-	local res, err = pool:query([[
+	local res, err = db:query([[
 		CREATE TEMPORARY TABLE IF NOT EXISTS null_test
 		(id INT PRIMARY KEY, data VARCHAR(10))
 	]])
 	testaux.assertneq(res, nil, "Test 20: Should create table")
 
 	-- Insert null value using prepared statement
-	local res, err = pool:query("INSERT INTO null_test VALUES (1, ?)", nil)
+	local res, err = db:query("INSERT INTO null_test VALUES (1, ?)", nil)
 	testaux.assertneq(res, nil, "Test 20.1: Should insert null value")
 	assert(res)
 	testaux.asserteq(res.affected_rows, 1, "Test 20.2: Should affect 1 row")
 
 	-- Retrieve and verify null
-	local res, err = pool:query("SELECT data FROM null_test WHERE id = 1")
+	local res, err = db:query("SELECT data FROM null_test WHERE id = 1")
 	testaux.assertneq(res, nil, "Test 20.3: Should retrieve null data")
 	assert(res)
 	testaux.asserteq(res[1].data, nil, "Test 20.4: Should maintain null value")
-	pool:close()
+	db:close()
 end)
 
 -- Test 21: test mysql last_insert_id
 testaux.case("Test 21: test mysql last_insert_id", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -785,21 +785,21 @@ testaux.case("Test 21: test mysql last_insert_id", function()
 		max_open_conns = 1,
 	}
 
-	local res, err = pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
+	local res, err = db:query("CREATE TEMPORARY TABLE IF NOT EXISTS test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
 	testaux.assertneq(res, nil, "Test 21: Should create table")
 
-	local res, err = pool:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
+	local res, err = db:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
 	testaux.assertneq(res, nil, "Test 21: Should insert data")
 	assert(res)
 	testaux.asserteq(res.last_insert_id, 1, "Test 21: Should return last insert id")
 
-	pool:close()
+	db:close()
 end)
 
 
 -- Test 22: test mysql transaction
 testaux.case("Test 22: test mysql transaction", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -808,78 +808,79 @@ testaux.case("Test 22: test mysql transaction", function()
 		max_open_conns = 3,
 	}
 
-	local res, err = pool:query("DROP TABLE IF EXISTS test_users")
+	local res, err = db:query("DROP TABLE IF EXISTS test_users")
 	testaux.assertneq(res, nil, "Test 22.1: Should drop table")
 	testaux.asserteq(err, nil, "Test 22.1: Should not return error")
 
-	local res, err = pool:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
+	local res, err = db:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
 	testaux.assertneq(res, nil, "Test 22.2: Should create table")
 	testaux.asserteq(err, nil, "Test 22.2: Should not return error")
 
-	local tx<close>, err = pool:begin()
+	local conn<close> = assert(db:acquire())
+	local res, err = conn:begin()
+	testaux.assertneq(res, nil, "Test 22.3: Start a transaction")
 	testaux.asserteq(err, nil, "Test 22.3: Should not return error")
 
-	assert(tx)
-	local res, err = tx:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
+	local res, err = conn:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
 	testaux.assertneq(res, nil, "Test 22.4: Should insert data")
 	testaux.asserteq(err, nil, "Test 22.4: Should not return error")
 
-	local res, err = tx:query("SELECT * FROM test_users")
+	local res, err = conn:query("SELECT * FROM test_users")
 	testaux.asserteq(#res, 1, "Test 22.5: Should select data")
 	testaux.asserteq(err, nil, "Test 22.5: Should not return error")
 
-	local res, err = pool:query("SELECT * FROM test_users")
+	local res, err = db:query("SELECT * FROM test_users")
 	testaux.asserteq(#res, 0, "Test 22.6: Transaction not commit, should not see data")
 	testaux.asserteq(err, nil, "Test 22.6: Should not return error")
 
-	local res, err = tx:commit()
+	local res, err = conn:commit()
 	testaux.asserteq(err, nil, "Test 22.7: Should not return error")
 
-	local res, err = tx:commit()
+	local res, err = conn:commit()
 	testaux.asserteq(res, nil, "Test 22.8: Transaction already committed")
 	testaux.assertneq(err, nil, "Test 22.8: Should return error")
 
-	local res, err = pool:query("SELECT * FROM test_users")
+	local res, err = db:query("SELECT * FROM test_users")
 	testaux.asserteq(#res, 1, "Test 22.9: Transaction commit, should see data")
 	testaux.asserteq(err, nil, "Test 22.9: Should not return error")
 
-	local res, err = pool:query("DROP TABLE IF EXISTS test_users")
+	local res, err = db:query("DROP TABLE IF EXISTS test_users")
 	testaux.assertneq(res, nil, "Test 22.10: Should drop table")
 	testaux.asserteq(err, nil, "Test 22.10: Should not return error")
 
-	local res, err = pool:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
+	local res, err = db:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
 	testaux.assertneq(res, nil, "Test 22.11: Should create table")
 	testaux.asserteq(err, nil, "Test 22.11: Should not return error")
 
-	local tx<close>, err = pool:begin()
+	local res, err = conn:begin()
+	testaux.assertneq(res, nil, "Test 22.12: Start another transaction on the same connection")
 	testaux.asserteq(err, nil, "Test 22.12: Should not return error")
-	assert(tx)
 
-	local res, err = tx:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
+	local res, err = conn:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
 	testaux.assertneq(res, nil, "Test 22.13: Should insert data")
 	testaux.asserteq(err, nil, "Test 22.13: Should not return error")
 
-	local res, err = tx:rollback()
+	local res, err = conn:rollback()
 	testaux.asserteq(err, nil, "Test 22.14: Should not return error")
 
-	local res, err = tx:rollback()
+	local res, err = conn:rollback()
 	testaux.asserteq(res, nil, "Test 22.15: Transaction already rolled back")
 	testaux.assertneq(err, nil, "Test 22.15: Should return error")
 
-	local res, err = pool:query("SELECT * FROM test_users")
+	local res, err = db:query("SELECT * FROM test_users")
 	testaux.asserteq(#res, 0, "Test 22.16: Transaction rollback, should not see data")
 	testaux.asserteq(err, nil, "Test 22.16: Should not return error")
 
-	local res, err = pool:query("DROP TABLE IF EXISTS test_users")
+	local res, err = db:query("DROP TABLE IF EXISTS test_users")
 	testaux.assertneq(res, nil, "Test 22.17: Should drop table")
 	testaux.asserteq(err, nil, "Test 22.17: Should not return error")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 23: test mysql query with date
 testaux.case("Test 23: test mysql query with date", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -888,36 +889,36 @@ testaux.case("Test 23: test mysql query with date", function()
 		max_open_conns = 1,
 	}
 
-	local res, err = pool:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, date DATE)")
+	local res, err = db:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, date DATE)")
 	testaux.assertneq(res, nil, "Test 23: Should create table")
 
-	local res, err = pool:query("INSERT INTO test_users (date) VALUES (?)", "2022-01-01")
+	local res, err = db:query("INSERT INTO test_users (date) VALUES (?)", "2022-01-01")
 	testaux.assertneq(res, nil, "Test 23: Should insert data")
 	testaux.asserteq(err, nil, "Test 23: Should not return error")
 
-	local res, err = pool:query("SELECT date FROM test_users where date = ?", "2022-01-01")
+	local res, err = db:query("SELECT date FROM test_users where date = ?", "2022-01-01")
 	testaux.assertneq(res, nil, "Test 23: Should select data")
 	testaux.asserteq(err, nil, "Test 23: Should not return error")
 	assert(res)
 	testaux.asserteq(res[1].date, "2022-01-01", "Test 23: Should select data")
 
-	local res, err = pool:query("DROP TABLE IF EXISTS test_users")
+	local res, err = db:query("DROP TABLE IF EXISTS test_users")
 	testaux.assertneq(res, nil, "Test 23: Should drop table")
 	testaux.asserteq(err, nil, "Test 23: Should not return error")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 24: test caching_sha2_password authentication (MySQL 8.0+)
 testaux.case("Test 24: test caching_sha2_password authentication (MySQL 8.0+)", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
 		database = "test",
 	}
 
-	local res, err = pool:query("SELECT @@version AS version")
+	local res, err = db:query("SELECT @@version AS version")
 	testaux.assertneq(res, nil, "Test 24.1: Should connect with default authentication")
 
 	-- Try to create a test user with caching_sha2_password (MySQL 8.0+)
@@ -925,59 +926,59 @@ testaux.case("Test 24: test caching_sha2_password authentication (MySQL 8.0+)", 
 		CREATE USER IF NOT EXISTS 'sha2testuser'@'%'
 		IDENTIFIED WITH caching_sha2_password BY 'sha2testpass'
 	]]
-	res, err = pool:query(create_user_sql)
+	res, err = db:query(create_user_sql)
 	if res then
-		pool:query("GRANT ALL ON test.* TO 'sha2testuser'@'%'")
-		pool:query("FLUSH PRIVILEGES")
-		pool:close()
+		db:query("GRANT ALL ON test.* TO 'sha2testuser'@'%'")
+		db:query("FLUSH PRIVILEGES")
+		db:close()
 
 		-- Test connecting with the sha2 user
-		local pool2 = mysql.open {
+		local db2 = mysql.open {
 			addr = "127.0.0.1:3306",
 			user = "sha2testuser",
 			password = "sha2testpass",
 			database = "test",
 		}
 
-		local res2, err2 = pool2:ping()
+		local res2, err2 = db2:ping()
 		testaux.assertneq(res2, nil, "Test 24.2: Should authenticate with caching_sha2_password")
 
 		-- Test query with sha2 user
-		local query_res, query_err = pool2:query("SELECT CURRENT_USER() AS user, 1+1 AS result")
+		local query_res, query_err = db2:query("SELECT CURRENT_USER() AS user, 1+1 AS result")
 		testaux.assertneq(query_res, nil, "Test 24.3: Should execute query with sha2 user")
 		testaux.asserteq(query_res[1].result, 2, "Test 24.4: Should return correct result")
 
-		pool2:close()
+		db2:close()
 
 		-- Test second connection (should use cached password - fast auth path)
-		local pool3 = mysql.open {
+		local db3 = mysql.open {
 			addr = "127.0.0.1:3306",
 			user = "sha2testuser",
 			password = "sha2testpass",
 			database = "test",
 		}
 
-		local res3, err3 = pool3:ping()
+		local res3, err3 = db3:ping()
 		testaux.assertneq(res3, nil, "Test 24.5: Should use fast auth with cached password")
-		pool3:close()
+		db3:close()
 
 		-- Cleanup
-		local pool4 = mysql.open {
+		local db4 = mysql.open {
 			addr = "127.0.0.1:3306",
 			user = "root",
 			password = "root",
 		}
-		pool4:query("DROP USER IF EXISTS 'sha2testuser'@'%'")
-		pool4:close()
+		db4:query("DROP USER IF EXISTS 'sha2testuser'@'%'")
+		db4:close()
 	else
 		-- MySQL 5.7 or earlier - skip caching_sha2_password tests
-		pool:close()
+		db:close()
 	end
 end)
 
 -- Test 25: test utf8mb4 charset support
 testaux.case("Test 25: test utf8mb4 charset support", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -986,28 +987,28 @@ testaux.case("Test 25: test utf8mb4 charset support", function()
 	}
 
 	-- Use a regular table instead of temporary
-	pool:query("DROP TABLE IF EXISTS emoji_test")
-	local res, err = pool:query("CREATE TABLE IF NOT EXISTS emoji_test (id INT PRIMARY KEY, content VARCHAR(100)) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+	db:query("DROP TABLE IF EXISTS emoji_test")
+	local res, err = db:query("CREATE TABLE IF NOT EXISTS emoji_test (id INT PRIMARY KEY, content VARCHAR(100)) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
 	testaux.assertneq(res, nil, "Test 25.1: Should create table with utf8mb4 charset")
 
 	-- Test multi-byte characters (avoiding emoji to reduce complexity)
 	local text = "Hello World 世界"
-	res, err = pool:query("INSERT INTO emoji_test VALUES (?, ?)", 1, text)
+	res, err = db:query("INSERT INTO emoji_test VALUES (?, ?)", 1, text)
 	testaux.assertneq(res, nil, "Test 25.2: Should insert multi-byte data" .. (err and (": " .. err.message) or ""))
 
-	res, err = pool:query("SELECT content FROM emoji_test WHERE id = ?", 1)
+	res, err = db:query("SELECT content FROM emoji_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 25.3: Should retrieve multi-byte data")
 	if res then
 		testaux.asserteq(res[1].content, text, "Test 25.4: Should maintain multi-byte characters")
 	end
 
-	pool:query("DROP TABLE IF EXISTS emoji_test")
-	pool:close()
+	db:query("DROP TABLE IF EXISTS emoji_test")
+	db:close()
 end)
 
 -- Test 26: test prepared statement cache validation
 testaux.case("Test 26: test prepared statement cache validation", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1016,27 +1017,27 @@ testaux.case("Test 26: test prepared statement cache validation", function()
 		max_open_conns = 1,
 	}
 
-	local res, err = pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS cache_test (id INT PRIMARY KEY, value INT)")
+	local res, err = db:query("CREATE TEMPORARY TABLE IF NOT EXISTS cache_test (id INT PRIMARY KEY, value INT)")
 	testaux.assertneq(res, nil, "Test 26.1: Should create table")
 
 	-- Execute same query multiple times to test statement cache
 	for i = 1, 5 do
-		res, err = pool:query("INSERT INTO cache_test VALUES (?, ?)", i, i * 10)
+		res, err = db:query("INSERT INTO cache_test VALUES (?, ?)", i, i * 10)
 		testaux.assertneq(res, nil, "Test 26.2." .. i .. ": Should insert data with cached statement")
 	end
 
 	-- Verify all inserts
-	res, err = pool:query("SELECT COUNT(*) as cnt FROM cache_test")
+	res, err = db:query("SELECT COUNT(*) as cnt FROM cache_test")
 	testaux.assertneq(res, nil, "Test 26.3: Should count rows")
 	assert(res)
 	testaux.asserteq(res[1].cnt, 5, "Test 26.4: Should have 5 rows")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 27: test multi-statement query support
 testaux.case("Test 27: test multi-statement query support", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1046,18 +1047,18 @@ testaux.case("Test 27: test multi-statement query support", function()
 	-- Test executing multiple simple statements
 	-- Note: Current driver uses prepared statements, which don't support multiple statements
 	-- This test verifies single statement behavior
-	local res, err = pool:query("SELECT 1 as first_result")
+	local res, err = db:query("SELECT 1 as first_result")
 	testaux.assertneq(res, nil, "Test 27.1: Should execute single statement")
 	if res then
 		testaux.asserteq(res[1].first_result, 1, "Test 27.2: Should get correct result")
 	end
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 28: test connection pool with max_open_conns = 0 (unlimited)
 testaux.case("Test 28: test connection pool with max_open_conns = 0 (unlimited)", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1071,7 +1072,7 @@ testaux.case("Test 28: test connection pool with max_open_conns = 0 (unlimited)"
 	local success_count = 0
 	for i = 1, 10 do
 		wg:fork(function()
-			local res, err = pool:query("SELECT SLEEP(0.1)")
+			local res, err = db:query("SELECT SLEEP(0.1)")
 			if res then
 				success_count = success_count + 1
 			end
@@ -1080,12 +1081,12 @@ testaux.case("Test 28: test connection pool with max_open_conns = 0 (unlimited)"
 	wg:wait()
 
 	testaux.asserteq(success_count, 10, "Test 28: Should handle unlimited connections")
-	pool:close()
+	db:close()
 end)
 
 -- Test 29: test connection object methods directly
 testaux.case("Test 29: test connection object methods directly", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1094,8 +1095,7 @@ testaux.case("Test 29: test connection object methods directly", function()
 		max_open_conns = 1,
 	}
 
-	-- Get a transaction connection
-	local conn<close>, err = pool:begin()
+	local conn<close>, err = db:acquire()
 	testaux.asserteq(err, nil, "Test 29.1: Should get connection")
 	assert(conn)
 
@@ -1103,6 +1103,8 @@ testaux.case("Test 29: test connection object methods directly", function()
 	local res, err = conn:ping()
 	testaux.assertneq(res, nil, "Test 29.2: Should ping via connection object")
 
+	testaux.asserteq(res.server_status & 1, 0, "Test 29.2a: Acquire without a transaction")
+	assert(conn:begin())
 	-- Test conn:query()
 	res, err = conn:query("SELECT 1 as val")
 	testaux.assertneq(res, nil, "Test 29.3: Should query via connection object")
@@ -1112,20 +1114,22 @@ testaux.case("Test 29: test connection object methods directly", function()
 	-- Test conn:commit()
 	res, err = conn:commit()
 	testaux.asserteq(err, nil, "Test 29.5: Should commit transaction")
+	res = assert(conn:query("SELECT CONNECTION_ID() AS id"))
+	testaux.asserteq(res[1].id, conn.connection_id, "Test 29.6: Commit keeps the same session")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 30: test PING command detailed response
 testaux.case("Test 30: test PING command detailed response", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
 		database = "test",
 	}
 
-	local res, err = pool:ping()
+	local res, err = db:ping()
 	testaux.assertneq(res, nil, "Test 30.1: Should ping successfully")
 	testaux.asserteq(err, nil, "Test 30.2: Should not have error")
 
@@ -1134,12 +1138,12 @@ testaux.case("Test 30: test PING command detailed response", function()
 	testaux.asserteq(res.type, "OK", "Test 30.3: Should be OK packet")
 	testaux.assertneq(res.server_status, nil, "Test 30.4: Should have server_status")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 31: test special data types (JSON, DECIMAL, BIT)
 testaux.case("Test 31: test special data types (JSON, DECIMAL, BIT)", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1149,19 +1153,19 @@ testaux.case("Test 31: test special data types (JSON, DECIMAL, BIT)", function()
 	}
 
 	-- Check MySQL version for JSON support
-	local res, err = pool:query("SELECT @@version AS version")
+	local res, err = db:query("SELECT @@version AS version")
 	local has_json = res and res[1].version:match("^[89]%.") ~= nil
 
 	if has_json then
 		-- Test JSON type
-		local create_res, create_err = pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS json_test (id INT PRIMARY KEY, data JSON)")
+		local create_res, create_err = db:query("CREATE TEMPORARY TABLE IF NOT EXISTS json_test (id INT PRIMARY KEY, data JSON)")
 		if create_res then
 			local json_data = '{"name":"Alice","age":30,"tags":["user","active"]}'
-			res, err = pool:query("INSERT INTO json_test VALUES (?, ?)", 1, json_data)
+			res, err = db:query("INSERT INTO json_test VALUES (?, ?)", 1, json_data)
 			testaux.assertneq(res, nil, "Test 31.1: Should insert JSON data" .. (err and (": " .. err.message) or ""))
 
 			if res then
-				res, err = pool:query("SELECT data FROM json_test WHERE id = ?", 1)
+				res, err = db:query("SELECT data FROM json_test WHERE id = ?", 1)
 				testaux.assertneq(res, nil, "Test 31.2: Should retrieve JSON data")
 				if res then
 					-- JSON may be reformatted by MySQL, just verify it's not empty
@@ -1172,31 +1176,31 @@ testaux.case("Test 31: test special data types (JSON, DECIMAL, BIT)", function()
 	end
 
 	-- Test DECIMAL type
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS decimal_test (id INT PRIMARY KEY, price DECIMAL(10,2))")
-	res, err = pool:query("INSERT INTO decimal_test VALUES (?, ?)", 1, "12345.67")
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS decimal_test (id INT PRIMARY KEY, price DECIMAL(10,2))")
+	res, err = db:query("INSERT INTO decimal_test VALUES (?, ?)", 1, "12345.67")
 	testaux.assertneq(res, nil, "Test 31.4: Should insert DECIMAL data")
 
-	res, err = pool:query("SELECT price FROM decimal_test WHERE id = ?", 1)
+	res, err = db:query("SELECT price FROM decimal_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 31.5: Should retrieve DECIMAL data")
 	assert(res)
 	testaux.asserteq(res[1].price, "12345.67", "Test 31.6: Should maintain DECIMAL precision")
 
 	-- Test BIT type
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS bit_test (id INT PRIMARY KEY, flags BIT(8))")
-	res, err = pool:query("INSERT INTO bit_test VALUES (?, b'10101010')", 1)
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS bit_test (id INT PRIMARY KEY, flags BIT(8))")
+	res, err = db:query("INSERT INTO bit_test VALUES (?, b'10101010')", 1)
 	testaux.assertneq(res, nil, "Test 31.7: Should insert BIT data")
 
-	res, err = pool:query("SELECT flags FROM bit_test WHERE id = ?", 1)
+	res, err = db:query("SELECT flags FROM bit_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 31.8: Should retrieve BIT data")
 	assert(res)
 	testaux.assertneq(res[1].flags, nil, "Test 31.9: Should have BIT data")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 32: test warning count validation
 testaux.case("Test 32: test warning count validation", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1206,10 +1210,10 @@ testaux.case("Test 32: test warning count validation", function()
 	}
 
 	-- Create a scenario that generates warnings (e.g., implicit type conversion)
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS warning_test (id INT PRIMARY KEY, value INT)")
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS warning_test (id INT PRIMARY KEY, value INT)")
 
 	-- Insert string into INT column (may generate warning in strict mode)
-	local res, err = pool:query("INSERT INTO warning_test VALUES (?, ?)", 1, 100)
+	local res, err = db:query("INSERT INTO warning_test VALUES (?, ?)", 1, 100)
 	testaux.assertneq(res, nil, "Test 32.1: Should insert data")
 	assert(res)
 	-- Check if warning_count field exists
@@ -1217,12 +1221,12 @@ testaux.case("Test 32: test warning count validation", function()
 		testaux.asserteq(type(res.warning_count), "number", "Test 32.2: Should have warning_count as number")
 	end
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 33: test BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB)
 testaux.case("Test 33: test BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB)", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1232,33 +1236,33 @@ testaux.case("Test 33: test BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB)", 
 	}
 
 	-- Test TINYBLOB (max 255 bytes)
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS blob_test (id INT PRIMARY KEY, data BLOB)")
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS blob_test (id INT PRIMARY KEY, data BLOB)")
 
 	local tiny_blob = string.rep("\xAB", 255)
-	local res, err = pool:query("INSERT INTO blob_test VALUES (?, ?)", 1, tiny_blob)
+	local res, err = db:query("INSERT INTO blob_test VALUES (?, ?)", 1, tiny_blob)
 	testaux.assertneq(res, nil, "Test 33.1: Should insert TINYBLOB data")
 
-	res, err = pool:query("SELECT data FROM blob_test WHERE id = ?", 1)
+	res, err = db:query("SELECT data FROM blob_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 33.2: Should retrieve TINYBLOB data")
 	assert(res)
 	testaux.asserteq(#res[1].data, 255, "Test 33.3: Should maintain TINYBLOB size")
 
 	-- Test larger BLOB (16KB) - use a reasonable size that definitely works
 	local blob_data = string.rep("\xCD", 16384)
-	res, err = pool:query("INSERT INTO blob_test VALUES (?, ?)", 2, blob_data)
+	res, err = db:query("INSERT INTO blob_test VALUES (?, ?)", 2, blob_data)
 	testaux.assertneq(res, nil, "Test 33.4: Should insert BLOB data")
 
-	res, err = pool:query("SELECT data FROM blob_test WHERE id = ?", 2)
+	res, err = db:query("SELECT data FROM blob_test WHERE id = ?", 2)
 	testaux.assertneq(res, nil, "Test 33.5: Should retrieve BLOB data")
 	assert(res)
 	testaux.asserteq(#res[1].data, 16384, "Test 33.6: Should maintain BLOB size")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 34: test ENUM and SET types
 testaux.case("Test 34: test ENUM and SET types", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1268,33 +1272,33 @@ testaux.case("Test 34: test ENUM and SET types", function()
 	}
 
 	-- Test ENUM type
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS enum_test (id INT PRIMARY KEY, status ENUM('active', 'inactive', 'pending'))")
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS enum_test (id INT PRIMARY KEY, status ENUM('active', 'inactive', 'pending'))")
 
-	local res, err = pool:query("INSERT INTO enum_test VALUES (?, ?)", 1, "active")
+	local res, err = db:query("INSERT INTO enum_test VALUES (?, ?)", 1, "active")
 	testaux.assertneq(res, nil, "Test 34.1: Should insert ENUM data")
 
-	res, err = pool:query("SELECT status FROM enum_test WHERE id = ?", 1)
+	res, err = db:query("SELECT status FROM enum_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 34.2: Should retrieve ENUM data")
 	assert(res)
 	testaux.asserteq(res[1].status, "active", "Test 34.3: Should maintain ENUM value")
 
 	-- Test SET type
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS set_test (id INT PRIMARY KEY, permissions SET('read', 'write', 'execute'))")
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS set_test (id INT PRIMARY KEY, permissions SET('read', 'write', 'execute'))")
 
-	res, err = pool:query("INSERT INTO set_test VALUES (?, ?)", 1, "read,write")
+	res, err = db:query("INSERT INTO set_test VALUES (?, ?)", 1, "read,write")
 	testaux.assertneq(res, nil, "Test 34.4: Should insert SET data")
 
-	res, err = pool:query("SELECT permissions FROM set_test WHERE id = ?", 1)
+	res, err = db:query("SELECT permissions FROM set_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 34.5: Should retrieve SET data")
 	assert(res)
 	testaux.assertneq(res[1].permissions, nil, "Test 34.6: Should have SET data")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 35: test TIMESTAMP with microsecond precision
 testaux.case("Test 35: test TIMESTAMP with microsecond precision", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1303,23 +1307,23 @@ testaux.case("Test 35: test TIMESTAMP with microsecond precision", function()
 		max_open_conns = 1,
 	}
 
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS timestamp_test (id INT PRIMARY KEY, created_at TIMESTAMP(6))")
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS timestamp_test (id INT PRIMARY KEY, created_at TIMESTAMP(6))")
 
-	local res, err = pool:query("INSERT INTO timestamp_test VALUES (?, NOW(6))", 1)
+	local res, err = db:query("INSERT INTO timestamp_test VALUES (?, NOW(6))", 1)
 	testaux.assertneq(res, nil, "Test 35.1: Should insert TIMESTAMP with microseconds")
 
-	res, err = pool:query("SELECT created_at FROM timestamp_test WHERE id = ?", 1)
+	res, err = db:query("SELECT created_at FROM timestamp_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 35.2: Should retrieve TIMESTAMP data")
 	assert(res)
 	-- Verify microsecond precision (should contain decimal point)
 	testaux.assertneq(res[1].created_at:find("%."), nil, "Test 35.3: Should have microsecond precision")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 36: test connection pool cleanup on error
 testaux.case("Test 36: test connection pool cleanup on error", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1329,20 +1333,20 @@ testaux.case("Test 36: test connection pool cleanup on error", function()
 	}
 
 	-- Execute a query that will fail
-	local res, err = pool:query("SELECT * FROM nonexistent_table_xyz")
+	local res, err = db:query("SELECT * FROM nonexistent_table_xyz")
 	testaux.asserteq(res, nil, "Test 36.1: Should fail on invalid table")
 	testaux.assertneq(err, nil, "Test 36.2: Should return error")
 
 	-- Verify pool is still functional after error
-	res, err = pool:query("SELECT 1 as val")
+	res, err = db:query("SELECT 1 as val")
 	testaux.assertneq(res, nil, "Test 36.3: Should work after previous error")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 37: test very long SQL query
 testaux.case("Test 37: test very long SQL query", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1355,17 +1359,17 @@ testaux.case("Test 37: test very long SQL query", function()
 		long_query = long_query .. " UNION ALL SELECT " .. i
 	end
 
-	local res, err = pool:query(long_query)
+	local res, err = db:query(long_query)
 	testaux.assertneq(res, nil, "Test 37.1: Should handle long SQL query")
 	assert(res)
 	testaux.asserteq(#res, 100, "Test 37.2: Should return 100 rows")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 38: test TIME type with negative values
 testaux.case("Test 38: test TIME type with negative values", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1374,23 +1378,23 @@ testaux.case("Test 38: test TIME type with negative values", function()
 		max_open_conns = 1,
 	}
 
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS time_test (id INT PRIMARY KEY, duration TIME)")
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS time_test (id INT PRIMARY KEY, duration TIME)")
 
 	-- Test negative time value
-	local res, err = pool:query("INSERT INTO time_test VALUES (?, ?)", 1, "-12:30:45")
+	local res, err = db:query("INSERT INTO time_test VALUES (?, ?)", 1, "-12:30:45")
 	testaux.assertneq(res, nil, "Test 38.1: Should insert negative TIME value")
 
-	res, err = pool:query("SELECT duration FROM time_test WHERE id = ?", 1)
+	res, err = db:query("SELECT duration FROM time_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 38.2: Should retrieve negative TIME")
 	assert(res)
 	testaux.asserteq(res[1].duration, "-12:30:45", "Test 38.3: Preserve the complete negative TIME value")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 39: test prepared statement with all NULL parameters
 testaux.case("Test 39: test prepared statement with all NULL parameters", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1399,26 +1403,26 @@ testaux.case("Test 39: test prepared statement with all NULL parameters", functi
 		max_open_conns = 1,
 	}
 
-	pool:query("CREATE TEMPORARY TABLE IF NOT EXISTS null_params_test (id INT PRIMARY KEY, val1 INT, val2 VARCHAR(50), val3 DATE)")
+	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS null_params_test (id INT PRIMARY KEY, val1 INT, val2 VARCHAR(50), val3 DATE)")
 
-	local res, err = pool:query("INSERT INTO null_params_test VALUES (?, ?, ?, ?)", 1, nil, nil, nil)
+	local res, err = db:query("INSERT INTO null_params_test VALUES (?, ?, ?, ?)", 1, nil, nil, nil)
 	testaux.assertneq(res, nil, "Test 39.1: Should insert all NULL parameters")
 
-	res, err = pool:query("SELECT * FROM null_params_test WHERE id = ?", 1)
+	res, err = db:query("SELECT * FROM null_params_test WHERE id = ?", 1)
 	testaux.assertneq(res, nil, "Test 39.2: Should retrieve NULL data")
 	assert(res)
 	testaux.asserteq(res[1].val1, nil, "Test 39.3: val1 should be NULL")
 	testaux.asserteq(res[1].val2, nil, "Test 39.4: val2 should be NULL")
 	testaux.asserteq(res[1].val3, nil, "Test 39.5: val3 should be NULL")
 
-	pool:close()
+	db:close()
 end)
 
 -- Test 40 uses the protocol peer below.
 
 -- Test 41: test transaction auto-rollback on connection close without explicit commit/rollback
 testaux.case("Test 41: test transaction auto-rollback on connection close without explicit commit/rollback", function()
-	local pool = mysql.open {
+	local db = mysql.open {
 		addr = "127.0.0.1:3306",
 		user = "root",
 		password = "root",
@@ -1428,36 +1432,37 @@ testaux.case("Test 41: test transaction auto-rollback on connection close withou
 	}
 
 	-- Prepare test table
-	pool:query("DROP TABLE IF EXISTS test_autorollback")
-	local res, err = pool:query("CREATE TABLE test_autorollback (id INT PRIMARY KEY, value INT)")
+	db:query("DROP TABLE IF EXISTS test_autorollback")
+	local res, err = db:query("CREATE TABLE test_autorollback (id INT PRIMARY KEY, value INT)")
 	testaux.assertneq(res, nil, "Test 41.1: Should create table")
 
 	-- Start a transaction and insert data, but don't commit/rollback
 	do
-		local tx, err = pool:begin()
+		local conn = assert(db:acquire())
+		local ok, err = conn:begin()
 		testaux.asserteq(err, nil, "Test 41.2: Should begin transaction")
-		assert(tx)
+		assert(ok)
 
-		res, err = tx:query("INSERT INTO test_autorollback VALUES (?, ?)", 1, 100)
+		res, err = conn:query("INSERT INTO test_autorollback VALUES (?, ?)", 1, 100)
 		testaux.assertneq(res, nil, "Test 41.3: Should insert data in transaction")
 
 		-- Verify data is visible within transaction
-		res, err = tx:query("SELECT * FROM test_autorollback")
+		res, err = conn:query("SELECT * FROM test_autorollback")
 		testaux.asserteq(#res, 1, "Test 41.4: Should see data within transaction")
 
 		-- Close transaction connection WITHOUT commit/rollback
-		-- This should trigger automatic rollback via conn_release()
-		tx:close()
+		-- This should trigger automatic rollback via session_release()
+		conn:close()
 	end
 
 	-- Now verify that the data was rolled back
-	res, err = pool:query("SELECT * FROM test_autorollback")
+	res, err = db:query("SELECT * FROM test_autorollback")
 	testaux.assertneq(res, nil, "Test 41.5: Should query after transaction close")
 	testaux.asserteq(#res, 0, "Test 41.6: Transaction should have been auto-rolled back, no data should exist")
 
 	-- Cleanup
-	pool:query("DROP TABLE IF EXISTS test_autorollback")
-	pool:close()
+	db:query("DROP TABLE IF EXISTS test_autorollback")
+	db:close()
 end)
 
 -- Test 42.1: Parameter metadata survives payload buffer growth
@@ -1540,7 +1545,7 @@ K6VNEhQBzM/N/hGmIniPbC7kTjqyohWoLGPT+xQAe8WB39zbIHl+xEDoGAYaaI8I
 hQIDAQAB
 -----END PUBLIC KEY-----
 ]]
-	local function openpool(opts, driver)
+	local function opendb(opts, driver)
 		opts = opts or {}
 		opts.addr = opts.addr or "127.0.0.1:3306"
 		opts.user = opts.user or "root"
@@ -1655,9 +1660,9 @@ hQIDAQAB
 		})
 		opts = opts or {}
 		opts.addr = "127.0.0.1:" .. port
-		local pool = openpool(opts, driver)
-		local ok, err = pcall(body, pool)
-		pool:close()
+		local db = opendb(opts, driver)
+		local ok, err = pcall(body, db)
+		db:close()
 		listener:close()
 		for _, sock in ipairs(sockets) do
 			sock:close()
@@ -1685,16 +1690,17 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 1)
 			assert(readmessage(sock) == "\x0e")
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			local tx = assert(pool:begin())
+		end, function(db)
+			local conn = assert(db:acquire())
+			assert(conn:begin())
 			local done = forkresult(function()
-				return pool:ping()
+				return db:ping()
 			end)
-			testaux.asserteq(pool.waiting_for_conn:size(), 1, "Test 15.1: Wait for the only session")
-			assert(tx:commit())
-			tx:close()
+			testaux.asserteq(db.waiting_for_conn:size(), 1, "Test 15.1: Wait for the only session")
+			assert(conn:commit())
+			conn:close()
 			assert(awaitresult(done, "queued request"))
-			testaux.asserteq(pool.open_count, 0, "Test 15.2: Final release frees the slot")
+			testaux.asserteq(db.open_count, 0, "Test 15.2: Final release frees the slot")
 		end)
 	end)
 
@@ -1710,40 +1716,40 @@ hQIDAQAB
 			if attempts == 1 then
 				testaux.await(release, "connection returned to the idle pool")
 			end
-		end, function(pool)
-			assert(pool:ping())
-			local idle = pool.conns_idle[1].sock
+		end, function(db)
+			assert(db:ping())
+			local idle = db.idle_sessions[1].sock
 			release:push(true)
 			local data, err = idle:read(1, 3000)
 			assert(not data and err == errno.EOF, "idle socket received server EOF")
-			local ok, perr = pool:ping()
+			local ok, perr = db:ping()
 			assert(ok, perr and perr.message)
 			testaux.asserteq(attempts, 2, "Test 40.1: First request after EOF uses a new session")
-			testaux.asserteq(pool.open_count, 1, "Test 40.2: Retire the previous session once")
+			testaux.asserteq(db.open_count, 1, "Test 40.2: Retire the previous session once")
 		end)
 	end)
 
 	testaux.case("Test 45.1: Idle expiration releases pool capacity", function()
-		local pool = openpool {max_idle_time = 1000}
-		assert(pool:ping())
+		local db = opendb {max_idle_time = 1000}
+		assert(db:ping())
 		testaux.elapse(2200)
-		testaux.asserteq(pool.open_count, 0, "Test 45.1: Expired connection is not counted")
+		testaux.asserteq(db.open_count, 0, "Test 45.1: Expired connection is not counted")
 		assert(awaitresult(forkresult(function()
-			return pool:ping()
+			return db:ping()
 		end), "replacement after idle expiration"))
-		pool:close()
+		db:close()
 	end)
 
 	testaux.case("Test 45.2: Lifetime expiration uses creation time", function()
-		local pool = openpool {max_open_conns = 0, max_lifetime = 60000}
-		assert(pool:ping())
-		local old = pool.conns_idle[1]
+		local db = opendb {max_open_conns = 0, max_lifetime = 60000}
+		assert(db:ping())
+		local old = db.idle_sessions[1]
 		local sock = old.sock
 		old.created_at = old.created_at - 60000
-		assert(pool:ping())
-		testaux.assertneq(pool.conns_idle[1].sock, sock, "Test 45.2: Lifetime is independent of return time")
-		testaux.asserteq(pool.open_count, 1, "Test 45.3: Replacing expired connection preserves count")
-		pool:close()
+		assert(db:ping())
+		testaux.assertneq(db.idle_sessions[1].sock, sock, "Test 45.2: Lifetime is independent of return time")
+		testaux.asserteq(db.open_count, 1, "Test 45.3: Replacing expired connection preserves count")
+		db:close()
 	end)
 
 	testaux.case("Test 45.3: Idle time and lifetime use millisecond boundaries", function()
@@ -1768,33 +1774,33 @@ hQIDAQAB
 			if session < 3 then
 				assert(readmessage(sock) == "\x01", "expired session should receive COM_QUIT")
 			end
-		end, function(pool)
-			assert(pool:ping())
+		end, function(db)
+			assert(db:ping())
 			now = 1010
-			assert(pool:ping())
+			assert(db:ping())
 			testaux.asserteq(attempts, 1, "Test 45.3: Reuse a 20 ms old connection")
 			now = 1030
-			assert(pool:ping())
+			assert(db:ping())
 			testaux.asserteq(attempts, 2, "Test 45.3: Expire at 40 ms with only 20 ms idle")
 			now = 1055
-			assert(pool:ping())
+			assert(db:ping())
 			testaux.asserteq(attempts, 3, "Test 45.3: Expire after 25 ms idle")
 		end, driver)
 	end)
 
 	testaux.case("Test 46: Broken connection releases a waiting request", function()
-		local pool = openpool()
-		local tx = assert(pool:begin())
+		local db = opendb()
+		local conn = assert(db:acquire())
 		local done = forkresult(function()
-			return pool:ping()
+			return db:ping()
 		end)
-		tx.conn.sock:close()
-		local ok = tx:ping()
+		conn.session.sock:close()
+		local ok = conn:ping()
 		assert(not ok)
-		tx:close()
+		conn:close()
 		local ok, err = awaitresult(done, "waiter after broken connection")
 		assert(ok, err and err.message)
-		pool:close()
+		db:close()
 	end)
 
 	testaux.case("Test 46.1: Failed login releases capacity to the next waiter", function()
@@ -1812,13 +1818,13 @@ hQIDAQAB
 				assert(readmessage(sock):byte() == 0x0e)
 				sendmessage(sock, OK_PACKET, 1)
 			end
-		end, function(pool)
+		end, function(db)
 			local first = forkresult(function()
-				return pool:ping()
+				return db:acquire()
 			end)
 			testaux.await(authenticating, "first login is in flight")
 			local second = forkresult(function()
-				return pool:ping()
+				return db:ping()
 			end)
 			release:push(true)
 			local result, err = awaitresult(first, "failed login returns")
@@ -1830,21 +1836,23 @@ hQIDAQAB
 	end)
 
 	testaux.case("Test 47: Pool close rejects waiting and subsequent requests", function()
-		local pool = openpool()
-		local tx = assert(pool:begin())
+		local db = opendb()
+		local conn = assert(db:acquire())
 		local done = forkresult(function()
-			return pool:query("SELECT 1")
+			return db:query("SELECT 1")
 		end)
-		pool:close()
+		db:close()
 		local result, err = awaitresult(done, "waiter after pool close")
 		testaux.asserteq(result, nil, "Test 47.1: Waiting query cannot execute after close")
 		testaux.asserteq(err.message, "pool is closed", "Test 47.2: Waiting query reports pool closure")
-		for _, method in ipairs({"ping", "begin", "query"}) do
-			local result, err = pool[method](pool, "SELECT 1")
+		for _, method in ipairs({"ping", "acquire", "query"}) do
+			local result, err = db[method](db, "SELECT 1")
 			testaux.asserteq(result, nil, "Test 47.3: Closed pool rejects " .. method)
 			testaux.asserteq(err.message, "pool is closed", "Test 47.4: Closed pool error")
 		end
-		tx:close()
+		assert(conn:ping())
+		conn:close()
+		testaux.asserteq(db.open_count, 0, "Test 47.5: Close the borrowed session on return")
 	end)
 
 	testaux.case("Test 48: Pool close wins an in-flight handshake", function()
@@ -1856,20 +1864,20 @@ hQIDAQAB
 			-- Withhold the login response until the client closes the socket.
 			local data, err = sock:read(1)
 			closed:push({data, err})
-		end, function(pool)
+		end, function(db)
 			local done = forkresult(function()
-				return pool:ping()
+				return db:ping()
 			end)
 			testaux.await(authenticating, "peer received the handshake response")
 			local waiters = {}
 			for i = 1, 2 do
 				waiters[i] = forkresult(function()
-					return pool:ping()
+					return db:ping()
 				end)
 			end
-			testaux.asserteq(pool.waiting_for_conn:size(), 2, "Test 48.6: Queue behind the handshake")
-			pool:close()
-			testaux.asserteq(pool.waiting_for_conn:size(), 0, "Test 48.7: Drain all waiters on close")
+			testaux.asserteq(db.waiting_for_conn:size(), 2, "Test 48.6: Queue behind the handshake")
+			db:close()
+			testaux.asserteq(db.waiting_for_conn:size(), 0, "Test 48.7: Drain all waiters on close")
 			for _, waiter in ipairs(waiters) do
 				local result, err = awaitresult(waiter, "queued ping after pool close")
 				testaux.asserteq(result, nil, "Test 48.8: Reject queued ping")
@@ -1878,7 +1886,7 @@ hQIDAQAB
 			local result, err = awaitresult(done, "handshake after pool close")
 			testaux.asserteq(result, nil, "Test 48.1: Closing pool cancels acquisition")
 			testaux.asserteq(err.message, "pool is closed", "Test 48.2: Handshake reports pool closure")
-			testaux.asserteq(pool.open_count, 0, "Test 48.3: Release the handshake slot once")
+			testaux.asserteq(db.open_count, 0, "Test 48.3: Release the handshake slot once")
 			local peer = testaux.await(closed, "peer saw the handshake socket close")
 			testaux.asserteq(peer[1], nil, "Test 48.4: No command during authentication")
 			testaux.asserteq(peer[2], errno.EOF, "Test 48.5: Client closed the socket")
@@ -1886,13 +1894,15 @@ hQIDAQAB
 	end)
 
 	testaux.case("Test 49: Repeated close cannot affect a later transaction", function()
-		local pool = openpool {max_idle_conns = 2}
-		local old = assert(pool:begin())
+		local db = opendb {max_idle_conns = 2}
+		local old = assert(db:acquire())
+		assert(old:begin())
 		assert(old:commit())
 		old:close()
 		old:close()
-		local current = assert(pool:begin())
-		testaux.assertneq(old, current, "Test 49.1: Each checkout has its own transaction handle")
+		local current = assert(db:acquire())
+		assert(current:begin())
+		testaux.assertneq(old, current, "Test 49.1: Each checkout has its own connection handle")
 		testaux.asserteq(old.connection_id, current.connection_id, "Test 49.1b: Reuse the same session")
 		old:close()
 		local status = assert(current:ping()).server_status
@@ -1900,10 +1910,13 @@ hQIDAQAB
 		local result, err = old:query("SELECT 1")
 		testaux.asserteq(result, nil, "Test 49.3: Closed handle cannot issue a query")
 		testaux.assertneq(err, nil, "Test 49.4: Closed handle reports an error")
+		result, err = old:begin()
+		testaux.asserteq(result, nil, "Test 49.4a: Closed handle cannot start a transaction")
+		testaux.asserteq(err.message, "connection is closed", "Test 49.4b: Report a closed handle")
 		assert(current:rollback())
 		current:close()
-		pool:close()
-		testaux.asserteq(pool.open_count, 0, "Test 49.5: Connection is destroyed once")
+		db:close()
+		testaux.asserteq(db.open_count, 0, "Test 49.5: Connection is destroyed once")
 	end)
 
 	testaux.case("Test 50: Native authentication without lenenc capability", function()
@@ -1923,8 +1936,8 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 2)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			local ok, err = pool:ping()
+		end, function(db)
+			local ok, err = db:ping()
 			assert(ok, err and err.message)
 		end)
 	end)
@@ -1944,8 +1957,8 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 8)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			local ok, err = pool:ping()
+		end, function(db)
+			local ok, err = db:ping()
 			assert(ok, err and err.message)
 		end)
 	end)
@@ -1962,13 +1975,13 @@ hQIDAQAB
 			local cmd = readmessage(sock)
 			assert(cmd:byte() == 0x0e, "connection reusable after result ERR")
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
+		end, function(db)
 			local rows, err = awaitresult(forkresult(function()
-				return pool:query("SELECT value")
+				return db:query("SELECT value")
 			end), "result ERR returns without another read")
 			testaux.asserteq(rows, nil, "Test 52.1: Interrupted result is not returned")
 			testaux.asserteq(err.errno, 1317, "Test 52.2: Preserve server error code")
-			assert(pool:ping())
+			assert(db:ping())
 		end)
 	end)
 
@@ -1985,11 +1998,11 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, seq)
 			assert(readmessage(sock):byte() == 0x0e, "all resultsets drained before ping")
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			local rows, err = pool:query("CALL multi()")
+		end, function(db)
+			local rows, err = db:query("CALL multi()")
 			assert(rows, err and err.message)
 			testaux.asserteq(rows, {{first = 7}, {second = "two"}}, "Test 53.1: Decode each resultset")
-			assert(pool:ping())
+			assert(db:ping())
 		end)
 	end)
 
@@ -2003,9 +2016,9 @@ hQIDAQAB
 				sendmessage(sock, string.pack("<BI4I2I2BI2", 0, 1, 0, 0, 0, 0), (last + 1) % 256)
 				assert(readmessage(sock):byte() == 0x17)
 				sendmessage(sock, OK_PACKET, 1)
-			end, function(pool)
+			end, function(db)
 				local sql = "DO '" .. string.rep("x", size - 6) .. "'"
-				local result, err = pool:query(sql)
+				local result, err = db:query(sql)
 				assert(result, err and err.message)
 			end)
 			collectgarbage("collect")
@@ -2022,8 +2035,8 @@ hQIDAQAB
 				local row = "\0\0\xfd" .. string.pack("<I3", n) .. string.rep("x", n - 1) .. "z"
 				seq = sendmessage(sock, row, seq)
 				sendmessage(sock, EOF_PACKET, seq)
-			end, function(pool)
-				local rows, err = pool:query("SELECT payload")
+			end, function(db)
+				local rows, err = db:query("SELECT payload")
 				assert(rows, err and err.message)
 				testaux.asserteq(#rows[1].payload, size - 6, "Test 54: Complete logical row length")
 				testaux.asserteq(rows[1].payload:sub(-1), "z", "Test 54: Final fragment preserved")
@@ -2048,8 +2061,8 @@ hQIDAQAB
 			seq = sendmessage(sock, row, seq)
 			assert(seq == 2, "two full fragments and empty terminator wrap through zero")
 			sendmessage(sock, EOF_PACKET, seq)
-		end, function(pool)
-			local rows, err = pool:query("SELECT payload")
+		end, function(db)
+			local rows, err = db:query("SELECT payload")
 			assert(rows, err and err.message)
 			testaux.asserteq(#rows, 252, "Test 54.7: All rows preserved across sequence wrap")
 			testaux.asserteq(rows[1].payload, "s", "Test 54.8: Preceding row preserved")
@@ -2064,11 +2077,11 @@ hQIDAQAB
 			login(sock)
 			assert(readmessage(sock) == "\x0e")
 			assert(sock:write(string.pack("<I3B", 129, 1)))
-		end, function(pool)
-			local result, err = pool:ping()
+		end, function(db)
+			local result, err = db:ping()
 			testaux.asserteq(result, nil, "Test 54.8: Reject oversized response")
 			testaux.assertcontains(err.message, "max_packet_size", "Test 54.8: Reject at the header")
-			testaux.asserteq(pool.open_count, 0, "Test 54.8: Discard the session with unread data")
+			testaux.asserteq(db.open_count, 0, "Test 54.8: Discard the session with unread data")
 		end)
 	end)
 
@@ -2082,12 +2095,12 @@ hQIDAQAB
 			end
 			-- Four full fragments leave four bytes below the 64 MiB limit.
 			assert(sock:write(string.pack("<I3B", 5, 5)))
-		end, function(pool)
-			testaux.asserteq(pool.max_packet_size, 64 * 1024 * 1024, "Test 54.11: Default packet limit")
-			local result, err = pool:ping()
+		end, function(db)
+			testaux.asserteq(db.max_packet_size, 64 * 1024 * 1024, "Test 54.11: Default packet limit")
+			local result, err = db:ping()
 			testaux.asserteq(result, nil, "Test 54.11: Reject the oversized logical packet")
 			testaux.assertcontains(err.message, "max_packet_size", "Test 54.11: Reject at fifth header")
-			testaux.asserteq(pool.open_count, 0, "Test 54.11: Discard the connection")
+			testaux.asserteq(db.open_count, 0, "Test 54.11: Discard the connection")
 		end)
 	end)
 
@@ -2096,13 +2109,13 @@ hQIDAQAB
 			login(sock)
 			preparepeer(sock, {})
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
+		end, function(db)
 			collectgarbage("collect")
 			collectgarbage("collect")
 			local before = collectgarbage("count")
 			for i = 1, 24 do
 				local sql = "DO '" .. string.rep("x", 65536) .. i .. "'"
-				assert(pool:query(sql))
+				assert(db:query(sql))
 			end
 			collectgarbage("collect")
 			collectgarbage("collect")
@@ -2120,11 +2133,11 @@ hQIDAQAB
 		testaux.asserteq(empty.message, "", "Test 56.2: Empty error message is valid")
 		withpeer(33180, nil, function(sock)
 			sendmessage(sock, packet, 0)
-		end, function(pool)
-			local result, err = pool:ping()
+		end, function(db)
+			local result, err = db:ping()
 			testaux.asserteq(result, nil, "Test 56.3: Reject the connection")
 			testaux.asserteq(err.message, "Too many connections", "Test 56.4: Preserve initial server error")
-			testaux.asserteq(pool.open_count, 0, "Test 56.5: Rejected connection releases capacity")
+			testaux.asserteq(db.open_count, 0, "Test 56.5: Rejected connection releases capacity")
 		end)
 	end)
 
@@ -2165,12 +2178,12 @@ hQIDAQAB
 				assert(readmessage(sock):byte() == 0x0e)
 				sendmessage(sock, OK_PACKET, 1)
 			end
-		end, function(pool)
-			local res, err = pool:query("SELECT value")
+		end, function(db)
+			local res, err = db:query("SELECT value")
 			testaux.asserteq(res, nil, "Test 57.4: Malformed row returns nil instead of throwing")
 			testaux.assertcontains(err.message, "invalid timestamp length", "Test 57.5: Preserve decode error")
-			testaux.asserteq(pool.open_count, 0, "Test 57.6: Broken session is retired")
-			assert(pool:ping())
+			testaux.asserteq(db.open_count, 0, "Test 57.6: Broken session is retired")
+			assert(db:ping())
 			testaux.asserteq(attempts, 2, "Test 57.7: Next request uses fresh session")
 		end)
 	end)
@@ -2185,8 +2198,8 @@ hQIDAQAB
 			assert(string.unpack("<I8", packet, 18) == size, "eight-byte length")
 			assert(packet:sub(26, 26) == "x" and packet:sub(-1) == "z", "complete parameter bytes")
 			sendmessage(sock, OK_PACKET, 2)
-		end, function(pool)
-			local result, err = pool:query("DO ?, ?", string.rep("x", size - 1) .. "z", nil)
+		end, function(db)
+			local result, err = db:query("DO ?, ?", string.rep("x", size - 1) .. "z", nil)
 			assert(result, err and err.message)
 		end)
 		collectgarbage("collect")
@@ -2229,8 +2242,8 @@ hQIDAQAB
 				sendmessage(sock, OK_PACKET, 2)
 				assert(readmessage(sock):byte() == 0x0e)
 				sendmessage(sock, OK_PACKET, 1)
-			end, function(pool)
-				assert(pool:ping())
+			end, function(db)
+				assert(db:ping())
 			end)
 		end)
 	end
@@ -2242,8 +2255,8 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 3)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, "\xff" .. string.pack("<I2", 1053) .. "#08S01Server shutdown", 1)
-		end, function(pool)
-			local result, err = pool:ping()
+		end, function(db)
+			local result, err = db:ping()
 			testaux.asserteq(result, nil, "Test 60.3: PING error is not confused with login OK")
 			testaux.asserteq(err.errno, 1053, "Test 60.4: Preserve PING server error")
 		end)
@@ -2262,9 +2275,9 @@ hQIDAQAB
 				assert(readmessage(sock):byte() == 0x0e)
 				sendmessage(sock, OK_PACKET, 1)
 			end
-		end, function(pool)
-			assert(pool:ping())
-			assert(pool:ping())
+		end, function(db)
+			assert(db:ping())
+			assert(db:ping())
 		end)
 	end)
 
@@ -2278,9 +2291,10 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 1)
 			assert(readmessage(sock) == "\3ROLLBACK")
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			local tx<close> = assert(pool:begin())
-			local result, err = tx:rollback()
+		end, function(db)
+			local conn<close> = assert(db:acquire())
+			assert(conn:begin())
+			local result, err = conn:rollback()
 			assert(result, err and err.message)
 		end)
 	end)
@@ -2296,8 +2310,8 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 4)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			assert(pool:ping())
+		end, function(db)
+			assert(db:ping())
 		end)
 	end)
 
@@ -2309,8 +2323,8 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 2)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			assert(pool:ping())
+		end, function(db)
+			assert(db:ping())
 		end)
 	end)
 
@@ -2320,11 +2334,11 @@ hQIDAQAB
 			sendmessage(sock, "\1\4", 2)
 			assert(readmessage(sock) == "\2")
 			sendmessage(sock, "\xff" .. string.pack("<I2", 1045) .. "#28000Access denied", 4)
-		end, function(pool)
-			local result, err = pool:ping()
+		end, function(db)
+			local result, err = db:ping()
 			testaux.asserteq(result, nil, "Reject failed authentication")
 			testaux.asserteq(err.errno, 1045, "Keep the server error number")
-			testaux.asserteq(pool.open_count, 0, "Release failed session")
+			testaux.asserteq(db.open_count, 0, "Release failed session")
 		end)
 	end)
 
@@ -2350,12 +2364,12 @@ hQIDAQAB
 			if case.next then
 				sendmessage(sock, case.next, seq)
 			end
-		end, function(pool)
+		end, function(db)
 			for _, case in ipairs(cases) do
-				local result, err = pool:ping()
+				local result, err = db:ping()
 				testaux.asserteq(result, nil, "Reject unexpected packet")
 				testaux.assertcontains(err.message, case.err, "Report auth error")
-				testaux.asserteq(pool.open_count, 0, "Release failed session")
+				testaux.asserteq(db.open_count, 0, "Release failed session")
 			end
 		end)
 	end)
@@ -2369,8 +2383,8 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 4)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			assert(pool:ping())
+		end, function(db)
+			assert(db:ping())
 		end)
 	end)
 
@@ -2386,8 +2400,8 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 2)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			assert(pool:ping())
+		end, function(db)
+			assert(db:ping())
 		end)
 	end)
 
@@ -2402,28 +2416,29 @@ hQIDAQAB
 			sendmessage(sock, OK_PACKET, 1)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			local tx = assert(pool:begin())
-			local result, err = tx:commit()
+		end, function(db)
+			local conn = assert(db:acquire())
+			assert(conn:begin())
+			local result, err = conn:commit()
 			testaux.asserteq(result, nil, "Test 61.1: COMMIT failure is reported")
 			testaux.asserteq(err.errno, 1180, "Test 61.2: Preserve commit error")
-			tx:close()
-			assert(pool:ping())
+			conn:close()
+			assert(db:ping())
 		end)
 	end)
 
 	testaux.case("Test 62: Invalid parameters retire their acquired session", function()
-		local pool = openpool()
+		local db = opendb()
 		assert_error(function()
-			pool:query("SELECT ?", {})
+			db:query("SELECT ?", {})
 		end, "invalid parameter type", "Test 62.1: Reject unsupported parameter type")
-		testaux.asserteq(pool.open_count, 0, "Test 62.2: Error does not leak a pool slot")
+		testaux.asserteq(db.open_count, 0, "Test 62.2: Error does not leak a pool slot")
 		assert_error(function()
-			pool:query("SELECT ?", 1, 2)
+			db:query("SELECT ?", 1, 2)
 		end, "require param_count", "Test 62.3: Reject incorrect parameter count")
-		testaux.asserteq(pool.open_count, 0, "Test 62.4: Argument mismatch does not leak a pool slot")
-		assert(pool:ping())
-		pool:close()
+		testaux.asserteq(db.open_count, 0, "Test 62.4: Argument mismatch does not leak a pool slot")
+		assert(db:ping())
+		db:close()
 	end)
 
 	testaux.case("Test 63: EOF during result metadata retires the session", function()
@@ -2438,13 +2453,13 @@ hQIDAQAB
 				assert(readmessage(sock):byte() == 0x0e)
 				sendmessage(sock, OK_PACKET, 1)
 			end
-		end, function(pool)
+		end, function(db)
 			local errno = require "silly.errno"
-			local result, err = pool:query("SELECT value")
+			local result, err = db:query("SELECT value")
 			testaux.asserteq(result, nil, "Test 63.1: Truncated metadata returns no rows")
 			testaux.assertcontains(err.message, errno.EOF, "Test 63.2: Preserve transport closure")
-			testaux.asserteq(pool.open_count, 0, "Test 63.3: Failed reader releases its slot")
-			assert(pool:ping())
+			testaux.asserteq(db.open_count, 0, "Test 63.3: Failed reader releases its slot")
+			assert(db:ping())
 			testaux.asserteq(attempts, 2, "Test 63.4: Subsequent request uses a fresh session")
 		end)
 	end)
@@ -2463,15 +2478,16 @@ hQIDAQAB
 				assert(readmessage(sock):byte() == 0x0e)
 				sendmessage(sock, OK_PACKET, 1)
 			end
-		end, function(pool)
-			local tx = assert(pool:begin())
+		end, function(db)
+			local conn = assert(db:acquire())
+			assert(conn:begin())
 			local done = forkresult(function()
-				return pool:ping()
+				return db:ping()
 			end)
-			tx:close()
+			conn:close()
 			assert(awaitresult(done, "waiter after failed rollback"))
 			testaux.asserteq(attempts, 2, "Test 64.1: Failed rollback session is not reused")
-			testaux.asserteq(pool.open_count, 1, "Test 64.2: Replacement owns the single pool slot")
+			testaux.asserteq(db.open_count, 1, "Test 64.2: Replacement owns the single pool slot")
 		end)
 	end)
 
@@ -2480,27 +2496,28 @@ hQIDAQAB
 			login(sock)
 			assert(readmessage(sock):byte() == 0x0e)
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
+		end, function(db)
 			assert(awaitresult(forkresult(function()
-				return pool:ping()
+				return db:ping()
 			end), "ping with negative limit"))
 		end)
 	end)
 
-	testaux.case("Test 67: Transaction handles expose session identity", function()
+	testaux.case("Test 67: Connection handles expose session identity", function()
 		withpeer(33196, nil, function(sock)
 			login(sock)
 			assert(readmessage(sock) == "\3BEGIN")
 			sendmessage(sock, "\0\0\0\3\0\0\0", 1)
 			assert(readmessage(sock) == "\3ROLLBACK")
 			sendmessage(sock, OK_PACKET, 1)
-		end, function(pool)
-			local tx = assert(pool:begin())
-			testaux.asserteq(tx.connection_id, 1, "Test 67.1: Connection id")
-			testaux.asserteq(tx.server_version, "8.0.0", "Test 67.2: Server version")
-			tx:close()
-			testaux.asserteq(tx.connection_id, 1, "Test 67.3: Connection id persists after close")
-			testaux.asserteq(tx.server_version, "8.0.0", "Test 67.4: Server version persists after close")
+		end, function(db)
+			local conn = assert(db:acquire())
+			assert(conn:begin())
+			testaux.asserteq(conn.connection_id, 1, "Test 67.1: Connection id")
+			testaux.asserteq(conn.server_version, "8.0.0", "Test 67.2: Server version")
+			conn:close()
+			testaux.asserteq(conn.connection_id, 1, "Test 67.3: Connection id persists after close")
+			testaux.asserteq(conn.server_version, "8.0.0", "Test 67.4: Server version persists after close")
 		end)
 	end)
 
@@ -2555,13 +2572,13 @@ hQIDAQAB
 				sendmessage(sock, col, 2)
 				sendmessage(sock, case[3], 3)
 			end
-		end, function(pool)
+		end, function(db)
 			for _, case in ipairs(cases) do
 				local reason = case[1]
-				local rows, err = pool:query("SELECT v")
+				local rows, err = db:query("SELECT v")
 				testaux.asserteq(rows, nil, "Test 70.1: Invalid metadata returns no rows")
 				testaux.assertcontains(err.message, reason, "Test 70.2: Report invalid " .. reason)
-				testaux.asserteq(pool.open_count, 0, "Test 70.3: Release failed session")
+				testaux.asserteq(db.open_count, 0, "Test 70.3: Release failed session")
 			end
 		end)
 	end)
@@ -2583,12 +2600,17 @@ hQIDAQAB
 				assert(readmessage(sock) == "\x0e")
 				sendmessage(sock, "\1" .. OK_PACKET:sub(2), 1)
 			end
-		end, function(pool)
+		end, function(db)
 			for _, method in ipairs({"ping", "begin", "ping"}) do
-				local result, err = pool[method](pool)
+				local conn, err = db:acquire()
+				local result
+				if conn then
+					result, err = conn[method](conn)
+					conn:close()
+				end
 				testaux.asserteq(result, nil, "Test 71.1: Reject malformed OK")
 				testaux.assertcontains(err.message, "parse_ok_packet", "Test 71.2: Report OK decode error")
-				testaux.asserteq(pool.open_count, 0, "Test 71.3: Release failed session")
+				testaux.asserteq(db.open_count, 0, "Test 71.3: Release failed session")
 			end
 		end)
 	end)
@@ -2602,13 +2624,14 @@ hQIDAQAB
 			sendmessage(sock, "\0\0\0\3\0\0\0", 1)
 			local data, err = sock:read(1, 3000)
 			closed:push({data, err})
-		end, function(pool)
+		end, function(db)
 			local ok, err = pcall(function()
-				local tx<close> = assert(pool:begin())
+				local conn<close> = assert(db:acquire())
+				assert(conn:begin())
 				error("abort transaction")
 			end)
 			assert(not ok and err:find("abort transaction", 1, true), err)
-			testaux.asserteq(pool.open_count, 0, "Test 73.1: Release the slot during unwinding")
+			testaux.asserteq(db.open_count, 0, "Test 73.1: Release the slot during unwinding")
 			local peer = testaux.await(closed, "transaction socket closed")
 			assert(not peer[1] and peer[2] == errno.EOF, "no command during error cleanup")
 		end)
@@ -2627,12 +2650,12 @@ hQIDAQAB
 				seq = sendmessage(sock, "\0\0" .. string.pack("<i4", i), seq)
 				sendmessage(sock, EOF_PACKET, seq)
 			end
-		end, function(pool)
+		end, function(db)
 			for i = 1, 2 do
-				local rows = assert(pool:query(sql, i))
+				local rows = assert(db:query(sql, i))
 				testaux.asserteq(rows, {{v = i}}, "Test 74.1: Decode using execution type")
 			end
-			local stmt = assert(pool.conns_idle[1].stmt_cache[sql])
+			local stmt = assert(db.idle_sessions[1].stmt_cache[sql])
 			testaux.asserteq(stmt.params, nil, "Test 74.2: Release parameter definitions")
 			testaux.asserteq(stmt.fields, nil, "Test 74.3: Release field definitions")
 		end)
@@ -2657,29 +2680,29 @@ hQIDAQAB
 			if case.eof then
 				sendmessage(sock, case.eof, seq)
 			end
-		end, function(pool)
+		end, function(db)
 			for _, case in ipairs(cases) do
-				local rows, err = pool:query("SELECT v")
+				local rows, err = db:query("SELECT v")
 				testaux.asserteq(rows, nil, "Test 75.1: Reject malformed prepare metadata")
 				testaux.assertcontains(err.message, case.err, "Test 75.2: Preserve decode failure")
-				testaux.asserteq(pool.open_count, 0, "Test 75.3: Retire failed connection")
+				testaux.asserteq(db.open_count, 0, "Test 75.3: Retire failed connection")
 			end
 		end)
 	end)
 
 	testaux.case("Test 76: TCP failure during pool close preserves the connect error", function()
 		local errno = require "silly.errno"
-		local pool = openpool()
+		local db = opendb()
 		local connect = tcp.connect
 		tcp.connect = function()
-			pool:close()
+			db:close()
 			return nil, errno.TIMEDOUT
 		end
-		local called, result, err = pcall(pool.ping, pool)
+		local called, result, err = pcall(db.ping, db)
 		tcp.connect = connect
 		assert(called, result)
 		testaux.asserteq(result, nil, "Test 76.1: Connection failed")
-		testaux.asserteq(pool.open_count, 0, "Test 76.2: Release the connection slot")
+		testaux.asserteq(db.open_count, 0, "Test 76.2: Release the connection slot")
 		testaux.assertcontains(err.message, errno.TIMEDOUT, "Test 76.3: Preserve the TCP error")
 	end)
 
@@ -2706,13 +2729,13 @@ hQIDAQAB
 			else
 				sendmessage(sock, case.packet, 0)
 			end
-		end, function(pool)
+		end, function(db)
 			for _, case in ipairs(cases) do
-				local result, err = pool:ping()
+				local result, err = db:ping()
 				testaux.asserteq(result, nil, "Test 77.1: Reject malformed login")
 				testaux.assertcontains(err.message, case.err, "Test 77.2: Report handshake error")
-				testaux.asserteq(next(pool.connecting), nil, "Test 77.3: Detach failed login")
-				testaux.asserteq(pool.open_count, 0, "Test 77.4: Release failed session")
+				testaux.asserteq(next(db.connecting), nil, "Test 77.3: Detach failed login")
+				testaux.asserteq(db.open_count, 0, "Test 77.4: Release failed session")
 			end
 		end)
 	end)
@@ -2732,13 +2755,13 @@ hQIDAQAB
 				assert(readmessage(sock) == "\1")
 				sendmessage(sock, "\1" .. PUBLIC_KEY, 4)
 			end
-		end, function(pool)
+		end, function(db)
 			local errors = {"failed to load server public key", "failed to encrypt password"}
 			for _, reason in ipairs(errors) do
-				local result, err = pool:ping()
+				local result, err = db:ping()
 				testaux.asserteq(result, nil, "Test 78.1: Reject failed key exchange")
 				testaux.assertcontains(err.message, reason, "Test 78.2: Report key exchange error")
-				testaux.asserteq(pool.open_count, 0, "Test 78.3: Release failed session")
+				testaux.asserteq(db.open_count, 0, "Test 78.3: Release failed session")
 			end
 		end)
 	end)
@@ -2747,12 +2770,78 @@ hQIDAQAB
 		-- A NUL in the username makes string.pack raise during login.
 		withpeer(33204, {user = "test\0user"}, function(sock)
 			sendmessage(sock, greetingpacket(), 0)
-		end, function(pool)
-			local result, err = pool:ping()
+		end, function(db)
+			local result, err = db:ping()
 			testaux.asserteq(result, nil, "Test 79.1: Reject invalid login")
 			testaux.asserteq(err.type, "ERR", "Test 79.2: Return a login error")
-			testaux.asserteq(next(pool.connecting), nil, "Test 79.3: Detach failed login")
-			testaux.asserteq(pool.open_count, 0, "Test 79.4: Release failed session")
+			testaux.asserteq(next(db.connecting), nil, "Test 79.3: Detach failed login")
+			testaux.asserteq(db.open_count, 0, "Test 79.4: Release failed session")
 		end)
+	end)
+
+	testaux.case("Test 88: One connection can run queries before and after a transaction", function()
+		withpeer(33211, nil, function(sock)
+			login(sock)
+			local execute = string.pack("<BI4", 0x17, 42)
+			preparepeer(sock, {}, 1, 42)
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, "\0\0\0\3\0\0\0", 1)
+			assert(readmessage(sock):sub(1, 5) == execute)
+			sendmessage(sock, "\0\0\0\3\0\0\0", 1)
+			assert(readmessage(sock) == "\3COMMIT")
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock):sub(1, 5) == execute)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			local conn<close> = assert(db:acquire())
+			local sql = "UPDATE t SET n = ?"
+			assert(conn:query(sql, 1))
+			assert(conn:begin())
+			local result, err = conn:begin()
+			testaux.asserteq(result, nil, "Test 88.1: Reject a nested transaction locally")
+			testaux.asserteq(err.message, "already in transaction", "Test 88.2: Report active transaction")
+			assert(conn:query(sql, 2))
+			assert(conn:commit())
+			assert(conn:query(sql, 3))
+			testaux.asserteq(#db.idle_sessions, 0, "Test 88.3: Commit keeps the connection checked out")
+		end)
+	end)
+
+	testaux.case("Test 89: Failed BEGIN leaves the connection available for retry", function()
+		withpeer(33212, nil, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1317) .. "#70100Begin interrupted", 1)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, "\0\0\0\3\0\0\0", 1)
+			assert(readmessage(sock) == "\3ROLLBACK")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			local conn<close> = assert(db:acquire())
+			local result, err = conn:begin()
+			testaux.asserteq(result, nil, "Test 89.1: BEGIN failed")
+			testaux.asserteq(err.errno, 1317, "Test 89.2: Preserve the server error")
+			result, err = conn:rollback()
+			testaux.asserteq(result, nil, "Test 89.3: Failed BEGIN needs no rollback")
+			testaux.asserteq(err.message, "not in transaction", "Test 89.4: No active transaction")
+			assert(conn:begin())
+			assert(conn:rollback())
+		end)
+	end)
+
+	testaux.case("Test 89.1: Only a database can acquire connections", function()
+		local db = opendb()
+		db:close()
+		for _, method in ipairs({"ping", "query", "acquire", "close"}) do
+			testaux.asserteq(mysql[method], nil, "Test 89.1: Keep " .. method .. " off the module")
+		end
+		testaux.asserteq(db.open, nil, "Test 89.1: Only the module opens databases")
+		testaux.asserteq(db.begin, nil, "Test 89.1: Only a connection starts transactions")
+
+		local conn<close>, err = db:acquire()
+		testaux.asserteq(conn, nil, "Test 89.1: A closed database returns no connection")
+		testaux.asserteq(err.type, "ERR", "Test 89.1: Return a structured error")
+		testaux.asserteq(err.message, "pool is closed", "Test 89.1: Preserve the close error")
 	end)
 end

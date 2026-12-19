@@ -46,20 +46,25 @@ SHOW VARIABLES LIKE 'max_connections';
 **3. 提升并发能力**
 
 ```lua
--- 无连接池：每次请求都建立新连接（慢）
-function handle_request()
-    local db = mysql.open{...}  -- 100ms 连接开销
-    local result = db:query("SELECT * FROM users")  -- 10ms 查询
+local mysql = require "silly.store.mysql"
+
+local function query_once(opts, sql)
+    local db = mysql.open(opts)
+    local result, err = db:query(sql)
     db:close()
-    return result
+    return result, err
 end
 
--- 有连接池：复用连接（快）
-local pool = mysql.open{...}  -- 只建立一次
+local db = mysql.open {
+    addr = "127.0.0.1:3306",
+    user = "app_user",
+    password = "app_password",
+    database = "mydb",
+    max_idle_conns = 5,
+}
 
-function handle_request()
-    local result = pool:query("SELECT * FROM users")  -- 10ms 查询
-    return result
+local function handle_request()
+    return db:query("SELECT * FROM users")
 end
 ```
 
@@ -70,7 +75,7 @@ end
 ```lua
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {
+local db = mysql.open {
     -- 连接信息
     addr = "127.0.0.1:3306",
     user = "app_user",
@@ -169,7 +174,7 @@ max_lifetime = 3600000
 #### 低负载应用（内部工具、管理后台）
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -191,7 +196,7 @@ local pool = mysql.open {
 #### 中等负载应用（小型 Web 服务）
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -213,7 +218,7 @@ local pool = mysql.open {
 #### 高负载应用（大型 API 服务）
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -243,7 +248,7 @@ local pool = mysql.open {
 -- mysql> SHOW VARIABLES LIKE 'max_connections';
 -- 假设返回 151
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -259,14 +264,14 @@ local pool = mysql.open {
 
 ```lua
 -- 不推荐：空闲连接过多
-local pool = mysql.open {
+local db = mysql.open {
     max_open_conns = 100,
     max_idle_conns = 100,  -- ❌ 浪费资源
     max_idle_time = 0,     -- ❌ 永不超时
 }
 
 -- 推荐：合理配置
-local pool = mysql.open {
+local db = mysql.open {
     max_open_conns = 100,
     max_idle_conns = 20,   -- ✅ 保持合理数量
     max_idle_time = 300000, -- ✅ 5 分钟超时
@@ -292,7 +297,7 @@ local config = {
 -- 根据时间或负载切换配置
 local current_config = is_peak_hour() and config.high_traffic or config.low_traffic
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -352,27 +357,27 @@ local silly = require "silly"
 local task = require "silly.task"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "root",
     password = "root",
     max_open_conns = 10,
 }
 
-task.fork(function()
-    -- ❌ 错误示例：事务连接未关闭
-    local tx = pool:begin()
-    tx:query("SELECT 1")
-    -- 忘记调用 tx:close() 或 tx:commit()
-    -- 连接泄漏！
-end)
+local function check_connection(db)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
+    end
+    return conn:ping()
+end
 
 task.fork(function()
-    -- ✅ 正确示例：使用 <close> 自动管理
-    local tx<close> = pool:begin()
-    tx:query("SELECT 1")
-    tx:commit()
-    -- tx 自动关闭，连接归还到池
+    local ok, err = check_connection(db)
+    if not ok then
+        print(err.message)
+    end
+    db:close()
 end)
 ```
 
@@ -383,7 +388,7 @@ end)
 -- MySQL max_connections = 151
 -- 每个实例最多：151 / 5 = 30
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -409,7 +414,7 @@ local task = require "silly.task"
 local time = require "silly.time"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "root",
     password = "root",
@@ -419,7 +424,7 @@ local pool = mysql.open {
 -- 定期检查连接数
 task.fork(function()
     while true do
-        local res = pool:query("SHOW PROCESSLIST")
+        local res = db:query("SHOW PROCESSLIST")
         local conn_count = #res
         print(string.format("[%s] 活跃连接数: %d",
             os.date("%Y-%m-%d %H:%M:%S"), conn_count))
@@ -434,33 +439,23 @@ task.fork(function()
 end)
 ```
 
-**方法 2：追踪事务连接**
+**方法 2  通过连接 ID 追踪借出和归还**
 
 ```lua
-local transaction_counter = 0
-
--- 包装 pool:begin()
-local original_begin = pool.begin
-
-function pool:begin()
-    local tx, err = original_begin(self)
-    if not tx then
+local id
+do
+    local conn<close>, err = db:acquire()
+    if not conn then
         return nil, err
     end
-
-    transaction_counter = transaction_counter + 1
-    local tx_id = transaction_counter
-    print(string.format("事务 #%d 开始", tx_id))
-
-    -- 包装 tx:close()
-    local original_close = tx.close
-    function tx:close()
-        print(string.format("事务 #%d 结束", tx_id))
-        return original_close(self)
+    id = conn.connection_id
+    print("借出连接", id)
+    local rows, err = conn:query("SELECT 1")
+    if not rows then
+        return nil, err
     end
-
-    return tx, err
 end
+print("归还连接", id)
 ```
 
 #### 预防措施
@@ -468,38 +463,41 @@ end
 **1. 始终使用 `<close>` 标记**
 
 ```lua
--- ✅ 推荐
-task.fork(function()
-    local tx<close> = pool:begin()
-    -- 无论是否出错，tx 都会自动关闭
-    tx:query("UPDATE users SET age = 30 WHERE id = 1")
-    tx:commit()
-end)
+local function find_user(db, id)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
+    end
+    return conn:query("SELECT * FROM users WHERE id = ?", id)
+end
 ```
 
-**2. 使用 pcall 保护**
+**2. 检查事务中的返回值**
+
+查询失败时直接返回错误。函数返回时，`<close>` 会回滚未完成的事务并归还连接。
 
 ```lua
-task.fork(function()
-    local tx<close> = pool:begin()
-
-    local ok, err = pcall(function()
-        tx:query("UPDATE users SET age = 30 WHERE id = 1")
-        tx:query("UPDATE accounts SET balance = 100 WHERE user_id = 1")
-        tx:commit()
-    end)
-
-    if not ok then
-        print("事务失败:", err)
-        tx:rollback()
+local function update_user(db, id, age)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
-end)
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    ok, err = conn:query("UPDATE users SET age = ? WHERE id = ?", age, id)
+    if not ok then
+        return nil, err
+    end
+    return conn:commit()
+end
 ```
 
 **3. 设置超时**
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -538,35 +536,23 @@ SET GLOBAL interactive_timeout = 28800;
 **方案 2：使用 ping 检测连接**
 
 ```lua
-local silly = require "silly"
-local task = require "silly.task"
-local mysql = require "silly.store.mysql"
-
-local pool = mysql.open {
-    addr = "127.0.0.1:3306",
-    user = "root",
-    password = "root",
-}
-
--- 查询前先 ping
-task.fork(function()
-    local ok, err = pool:ping()
-    if not ok then
-        print("连接已断开:", err.message)
-        -- 重建连接池
-        pool:close()
-        pool = mysql.open {...}
+local function query_after_ping(db, sql, ...)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
-
-    -- 执行查询
-    local res = pool:query("SELECT * FROM users")
-end)
+    local ok, err = conn:ping()
+    if not ok then
+        return nil, err
+    end
+    return conn:query(sql, ...)
+end
 ```
 
 **方案 3：设置合理的连接生命周期**
 
 ```lua
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -582,7 +568,8 @@ local pool = mysql.open {
 #### 实现自动重连
 
 ```lua
-local silly = require "silly"
+local task = require "silly.task"
+local time = require "silly.time"
 local mysql = require "silly.store.mysql"
 
 local DBPool = {}
@@ -591,7 +578,7 @@ DBPool.__index = DBPool
 function DBPool.new(config)
     local self = setmetatable({}, DBPool)
     self.config = config
-    self.pool = mysql.open(config)
+    self.db = mysql.open(config)
     self.reconnect_attempts = 0
     self.max_reconnect_attempts = 5
     return self
@@ -602,7 +589,7 @@ function DBPool:query(sql, ...)
     local retry_delay = 1000  -- 1 秒
 
     for attempt = 1, max_retries do
-        local res, err = self.pool:query(sql, ...)
+        local res, err = self.db:query(sql, ...)
 
         if res then
             -- 成功，重置重连计数
@@ -642,30 +629,18 @@ function DBPool:reconnect()
     end
 
     -- 关闭旧连接池
-    pcall(function()
-        self.pool:close()
-    end)
-
-    -- 创建新连接池
-    local ok, err = pcall(function()
-        self.pool = mysql.open(self.config)
-        local res, err = self.pool:ping()
-        if not res then
-            error(err.message)
-        end
-    end)
-
-    if ok then
-        print("✅ 重连成功")
-        return true
-    else
-        print("❌ 重连失败:", err)
+    self.db:close()
+    self.db = mysql.open(self.config)
+    local ok, err = self.db:ping()
+    if not ok then
+        print(err.message)
         return false
     end
+    return true
 end
 
 function DBPool:close()
-    self.pool:close()
+    self.db:close()
 end
 
 local db = DBPool.new {
@@ -695,11 +670,10 @@ end)
 #### 应用启动时创建连接池
 
 ```lua
-local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
 -- 全局连接池（应用启动时创建）
-local DB = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -708,20 +682,7 @@ local DB = mysql.open {
     max_idle_conns = 5,
 }
 
--- 导出接口
-return {
-    query = function(sql, ...)
-        return DB:query(sql, ...)
-    end,
-
-    begin = function()
-        return DB:begin()
-    end,
-
-    close = function()
-        DB:close()
-    end,
-}
+return db
 ```
 
 #### 应用关闭时优雅关闭
@@ -731,14 +692,14 @@ local silly = require "silly"
 local signal = require "silly.signal"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 -- 监听退出信号
 signal.signal("INT", function()
     print("收到退出信号，正在关闭...")
 
     -- 关闭连接池
-    pool:close()
+    db:close()
     print("连接池已关闭")
 
     -- 退出应用
@@ -753,73 +714,57 @@ print("应用已启动，按 Ctrl+C 退出")
 #### 使用 `<close>` 自动管理
 
 ```lua
-local silly = require "silly"
-local task = require "silly.task"
-local mysql = require "silly.store.mysql"
-
-local pool = mysql.open {...}
-
-task.fork(function()
-    -- 使用 <close> 确保事务连接被关闭
-    local tx<close> = pool:begin()
-
-    -- 执行操作
-    tx:query("UPDATE accounts SET balance = balance - 100 WHERE id = 1")
-    tx:query("UPDATE accounts SET balance = balance + 100 WHERE id = 2")
-
-    -- 提交事务
-    local ok, err = tx:commit()
-    if not ok then
-        print("提交失败:", err.message)
-        tx:rollback()
+local function add_credit(db, id, amount)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
-
-    -- tx 自动关闭
-end)
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    ok, err = conn:query("UPDATE accounts SET balance = balance + ? WHERE id = ?", amount, id)
+    if not ok then
+        return nil, err
+    end
+    return conn:commit()
+end
 ```
 
 #### 事务错误处理
 
+在同一条连接上完成两次更新。提交前验证每次更新都只影响了一行。
+
 ```lua
-local function transfer(from_id, to_id, amount)
-    local tx<close>, err = pool:begin()
-    if not tx then
-        return nil, "无法开始事务: " .. err.message
-    end
-
-    -- 使用 pcall 捕获所有错误
-    local ok, err = pcall(function()
-        -- 扣款
-        local res, err = tx:query(
-            "UPDATE accounts SET balance = balance - ? WHERE id = ?",
-            amount, from_id
-        )
-        if not res then
-            error(err.message)
-        end
-
-        -- 到账
-        res, err = tx:query(
-            "UPDATE accounts SET balance = balance + ? WHERE id = ?",
-            amount, to_id
-        )
-        if not res then
-            error(err.message)
-        end
-
-        -- 提交
-        res, err = tx:commit()
-        if not res then
-            error(err.message)
-        end
-    end)
-
-    if not ok then
-        tx:rollback()
+local function transfer(db, from_id, to_id, amount)
+    local conn<close>, err = db:acquire()
+    if not conn then
         return nil, err
     end
-
-    return true
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    local debit, err = conn:query(
+        "UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?",
+        amount, from_id, amount
+    )
+    if not debit then
+        return nil, err
+    end
+    if debit.affected_rows ~= 1 then
+        return nil, {message = "Cannot debit the source account"}
+    end
+    local credit, err = conn:query(
+        "UPDATE accounts SET balance = balance + ? WHERE id = ?", amount, to_id
+    )
+    if not credit then
+        return nil, err
+    end
+    if credit.affected_rows ~= 1 then
+        return nil, {message = "Cannot credit the destination account"}
+    end
+    return conn:commit()
 end
 ```
 
@@ -830,41 +775,44 @@ end
 #### 问题示例
 
 ```lua
--- ❌ 错误：长事务
-task.fork(function()
-    local tx<close> = pool:begin()
-
-    -- 大量查询（占用连接很久）
-    for i = 1, 10000 do
-        tx:query("INSERT INTO logs VALUES (?, ?)", i, "log message")
+local function insert_logs(db, first, last)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    for id = first, last do
+        ok, err = conn:query("INSERT INTO logs VALUES (?, ?)", id, "log message")
+        if not ok then
+            return nil, err
+        end
+    end
+    return conn:commit()
+end
 
-    tx:commit()
-end)
+local ok, err = insert_logs(db, 1, 10000)
+if not ok then
+    return nil, err
+end
 ```
 
 #### 改进方案
 
 **方案 1：分批处理**
 
+每次调用 `insert_logs` 都会在下一批开始之前归还连接。
+
 ```lua
--- ✅ 正确：分批处理
-task.fork(function()
-    local batch_size = 100
-
-    for batch = 1, 100 do
-        local tx<close> = pool:begin()
-
-        -- 每批处理 100 条
-        for i = 1, batch_size do
-            local id = (batch - 1) * batch_size + i
-            tx:query("INSERT INTO logs VALUES (?, ?)", id, "log message")
-        end
-
-        tx:commit()
-        -- 释放连接，让其他请求使用
+local batch_size = 100
+for first = 1, 10000, batch_size do
+    local ok, err = insert_logs(db, first, first + batch_size - 1)
+    if not ok then
+        return nil, err
     end
-end)
+end
 ```
 
 **方案 2：批量插入**
@@ -878,7 +826,7 @@ task.fork(function()
     end
 
     -- 单条 SQL 插入所有数据
-    pool:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
+    db:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
 end)
 ```
 
@@ -890,7 +838,7 @@ end)
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {
+local db = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
@@ -906,7 +854,7 @@ local function warmup_pool(count)
     local tasks = {}
     for i = 1, count do
         table.insert(tasks, task.fork(function()
-            local ok, err = pool:ping()
+            local ok, err = db:ping()
             if ok then
                 print(string.format("连接 #%d 就绪", i))
             else
@@ -939,12 +887,12 @@ print("应用已启动")
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 -- 监控活跃连接
 task.fork(function()
     while true do
-        local res = pool:query([[
+        local res = db:query([[
             SELECT COUNT(*) as count
             FROM information_schema.PROCESSLIST
             WHERE User = 'app_user'
@@ -971,12 +919,12 @@ end)
 监控查询等待连接的时间。
 
 ```lua
-local function timed_query(pool, sql, ...)
+local function timed_query(db, sql, ...)
     local wait_start = silly.time.now()
 
     -- 执行查询（可能需要等待连接）
     local query_start = silly.time.now()
-    local res, err = pool:query(sql, ...)
+    local res, err = db:query(sql, ...)
     local query_end = silly.time.now()
 
     local wait_time = query_start - wait_start
@@ -997,7 +945,7 @@ end
 
 -- 使用
 task.fork(function()
-    local res, err = timed_query(pool, "SELECT * FROM users WHERE id = ?", 1)
+    local res, err = timed_query(db, "SELECT * FROM users WHERE id = ?", 1)
 end)
 ```
 
@@ -1012,10 +960,10 @@ local stats = {
     error = 0,
 }
 
-local function tracked_query(pool, sql, ...)
+local function tracked_query(db, sql, ...)
     stats.total = stats.total + 1
 
-    local res, err = pool:query(sql, ...)
+    local res, err = db:query(sql, ...)
 
     if res then
         stats.success = stats.success + 1
@@ -1058,7 +1006,7 @@ end)
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 local metrics = {
     queries = {total = 0, success = 0, error = 0},
@@ -1070,7 +1018,7 @@ local metrics = {
 local function monitored_query(sql, ...)
     local wait_start = silly.time.now()
     local query_start = silly.time.now()
-    local res, err = pool:query(sql, ...)
+    local res, err = db:query(sql, ...)
     local query_end = silly.time.now()
 
     -- 记录指标
@@ -1179,7 +1127,7 @@ max_open_conns = (500 × 100) ÷ 1000 × 1.5 = 75
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 -- 测试查询性能
 local function benchmark()
@@ -1187,7 +1135,7 @@ local function benchmark()
     local start = silly.time.now()
 
     for i = 1, total_queries do
-        pool:query("SELECT * FROM users WHERE id = ?", i % 100)
+        db:query("SELECT * FROM users WHERE id = ?", i % 100)
     end
 
     local elapsed = silly.time.now() - start
@@ -1212,7 +1160,7 @@ benchmark()
 ```lua
 -- ❌ 慢：逐条插入
 for i = 1, 1000 do
-    pool:query("INSERT INTO logs VALUES (?, ?)", i, "message")
+    db:query("INSERT INTO logs VALUES (?, ?)", i, "message")
 end
 
 -- ✅ 快：批量插入
@@ -1220,7 +1168,7 @@ local values = {}
 for i = 1, 1000 do
     table.insert(values, string.format("(%d, 'message')", i))
 end
-pool:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
+db:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
 ```
 
 #### 批量查询（IN 子句）
@@ -1229,7 +1177,7 @@ pool:query("INSERT INTO logs VALUES " .. table.concat(values, ","))
 -- ❌ 慢：逐条查询
 local users = {}
 for _, id in ipairs(user_ids) do
-    local res = pool:query("SELECT * FROM users WHERE id = ?", id)
+    local res = db:query("SELECT * FROM users WHERE id = ?", id)
     if res and #res > 0 then
         table.insert(users, res[1])
     end
@@ -1237,28 +1185,29 @@ end
 
 -- ✅ 快：批量查询
 local ids = table.concat(user_ids, ",")
-local users = pool:query("SELECT * FROM users WHERE id IN (" .. ids .. ")")
+local users = db:query("SELECT * FROM users WHERE id IN (" .. ids .. ")")
 ```
 
 ### 3. 预处理语句缓存
 
-Silly 自动缓存预处理语句，相同 SQL 会复用。
+每条物理连接独立缓存预处理语句。需要连续复用同一条语句时，先借出一条连接。
 
 ```lua
-local silly = require "silly"
-local mysql = require "silly.store.mysql"
-
-local pool = mysql.open {...}
-
-task.fork(function()
-    -- 第一次执行：准备语句
-    pool:query("SELECT * FROM users WHERE id = ?", 1)
-
-    -- 后续执行：复用预处理语句（更快）
-    for i = 2, 1000 do
-        pool:query("SELECT * FROM users WHERE id = ?", i)
+local function lookup_users(db, ids)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
     end
-end)
+    local users = {}
+    for _, id in ipairs(ids) do
+        local rows, err = conn:query("SELECT * FROM users WHERE id = ?", id)
+        if not rows then
+            return nil, err
+        end
+        users[id] = rows[1]
+    end
+    return users, nil
+end
 ```
 
 **优化建议**：
@@ -1268,10 +1217,10 @@ end)
 
 ```lua
 -- ❌ 不推荐：无法复用预处理语句
-pool:query("SELECT * FROM users WHERE id = " .. id)
+db:query("SELECT * FROM users WHERE id = " .. id)
 
 -- ✅ 推荐：复用预处理语句
-pool:query("SELECT * FROM users WHERE id = ?", id)
+db:query("SELECT * FROM users WHERE id = ?", id)
 ```
 
 ### 4. 索引优化
@@ -1282,12 +1231,12 @@ pool:query("SELECT * FROM users WHERE id = ?", id)
 local silly = require "silly"
 local mysql = require "silly.store.mysql"
 
-local pool = mysql.open {...}
+local db = mysql.open {...}
 
 -- 使用 EXPLAIN 分析查询
 task.fork(function()
     local sql = "SELECT * FROM users WHERE email = ?"
-    local res = pool:query("EXPLAIN " .. sql, "user@example.com")
+    local res = db:query("EXPLAIN " .. sql, "user@example.com")
 
     print("查询分析:")
     for _, row in ipairs(res) do

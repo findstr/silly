@@ -938,29 +938,33 @@ local function transaction_with_deadlock_retry(func, max_retries)
     max_retries = max_retries or 3
 
     for i = 1, max_retries do
-        local tx<close>, err = db:begin()
-        if not tx then
+        local conn<close>, err = db:acquire()
+        if not conn then
+            return nil, "无法获取连接 (" .. err.message .. ")"
+        end
+        local started, err = conn:begin()
+        if not started then
             return nil, "无法开始事务: " .. err.message
         end
 
         -- 执行事务操作
-        local ok, result = silly.pcall(function()
-            return func(tx)
-        end)
-
+        local ok, result, err = silly.pcall(func, conn)
         if not ok then
-            tx:rollback()
-            return nil, "事务执行失败: " .. result
+            return nil, result
+        end
+        if not result then
+            return nil, err
         end
 
         -- 尝试提交
-        local commit_ok, commit_err = tx:commit()
+        local commit_ok, commit_err = conn:commit()
         if commit_ok then
             return result
         end
 
         -- 检查是否是死锁错误 (1213)
         if commit_err.errno == 1213 then
+            conn:close()
             print(string.format("检测到死锁 (尝试 %d/%d)，重试中...",
                 i, max_retries))
             if i < max_retries then
@@ -982,7 +986,7 @@ end
 正确处理事务中的错误。
 
 ```lua
-local silly = require "silly"
+local task = require "silly.task"
 local mysql = require "silly.store.mysql"
 
 local db = mysql.open {
@@ -992,83 +996,73 @@ local db = mysql.open {
     database = "test",
 }
 
--- 创建测试表
-task.fork(function()
-    db:query([[
-        CREATE TEMPORARY TABLE accounts (
-            id INT PRIMARY KEY,
-            balance DECIMAL(10, 2) NOT NULL CHECK (balance >= 0)
-        )
-    ]])
-    db:query("INSERT INTO accounts VALUES (1, 1000), (2, 500)")
-end)
-
 -- 转账函数（带错误处理）
-local function transfer(from_id, to_id, amount)
+local function transfer(conn, from_id, to_id, amount)
     -- 参数验证
     if amount <= 0 then
         return nil, "转账金额必须大于0"
     end
 
     -- 开始事务
-    local tx<close>, err = db:begin()
-    if not tx then
+    local started, err = conn:begin()
+    if not started then
         return nil, "无法开始事务: " .. err.message
     end
 
     -- 检查源账户余额
-    local res, err = tx:query("SELECT balance FROM accounts WHERE id = ?", from_id)
+    local res, err = conn:query("SELECT balance FROM accounts WHERE id = ?", from_id)
     if not res then
-        tx:rollback()
+        conn:rollback()
         return nil, "查询失败: " .. err.message
     end
 
     if #res == 0 then
-        tx:rollback()
+        conn:rollback()
         return nil, "源账户不存在"
     end
 
     local balance = tonumber(res[1].balance)
     if balance < amount then
-        tx:rollback()
+        conn:rollback()
         return nil, string.format("余额不足 (当前: %.2f, 需要: %.2f)", balance, amount)
     end
 
     -- 检查目标账户是否存在
-    res, err = tx:query("SELECT id FROM accounts WHERE id = ?", to_id)
+    res, err = conn:query("SELECT id FROM accounts WHERE id = ?", to_id)
     if not res then
-        tx:rollback()
+        conn:rollback()
         return nil, "查询失败: " .. err.message
     end
 
     if #res == 0 then
-        tx:rollback()
+        conn:rollback()
         return nil, "目标账户不存在"
     end
 
     -- 扣款
-    res, err = tx:query(
+    res, err = conn:query(
         "UPDATE accounts SET balance = balance - ? WHERE id = ?",
         amount, from_id
     )
     if not res then
-        tx:rollback()
+        conn:rollback()
         return nil, "扣款失败: " .. err.message
     end
 
     -- 到账
-    res, err = tx:query(
+    res, err = conn:query(
         "UPDATE accounts SET balance = balance + ? WHERE id = ?",
         amount, to_id
     )
     if not res then
-        tx:rollback()
+        conn:rollback()
         return nil, "到账失败: " .. err.message
     end
 
     -- 提交事务
-    local ok, err = tx:commit()
+    local ok, err = conn:commit()
     if not ok then
+        conn:rollback()
         return nil, "提交失败: " .. err.message
     end
 
@@ -1077,37 +1071,67 @@ end
 
 -- 测试
 task.fork(function()
+    local conn<close>, err = db:acquire()
+    if not conn then
+        db:close()
+        print(err.message)
+        return
+    end
+    local created, err = conn:query([[
+        CREATE TEMPORARY TABLE accounts (
+            id INT PRIMARY KEY,
+            balance DECIMAL(10, 2) NOT NULL CHECK (balance >= 0)
+        )
+    ]])
+    if not created then
+        db:close()
+        print(err.message)
+        return
+    end
+    local inserted, err = conn:query("INSERT INTO accounts VALUES (1, 1000), (2, 500)")
+    if not inserted then
+        db:close()
+        print(err.message)
+        return
+    end
+
     print("=== 测试转账功能 ===\n")
 
     -- 1. 成功转账
     print("1. 正常转账:")
-    local ok, msg = transfer(1, 2, 100)
+    local ok, msg = transfer(conn, 1, 2, 100)
     print("  结果:", msg)
 
     -- 2. 余额不足
     print("\n2. 余额不足:")
-    ok, msg = transfer(2, 1, 10000)
+    ok, msg = transfer(conn, 2, 1, 10000)
     print("  结果:", msg)
 
     -- 3. 账户不存在
     print("\n3. 账户不存在:")
-    ok, msg = transfer(1, 999, 50)
+    ok, msg = transfer(conn, 1, 999, 50)
     print("  结果:", msg)
 
     -- 4. 金额无效
     print("\n4. 金额无效:")
-    ok, msg = transfer(1, 2, -50)
+    ok, msg = transfer(conn, 1, 2, -50)
     print("  结果:", msg)
 
     -- 验证余额
     print("\n=== 最终余额 ===")
-    local res = db:query("SELECT * FROM accounts ORDER BY id")
+    local res, err = conn:query("SELECT * FROM accounts ORDER BY id")
+    if not res then
+        db:close()
+        print(err.message)
+        return
+    end
     for _, account in ipairs(res) do
         print(string.format("账户 %d: %.2f 元", account.id, account.balance))
     end
 
     db:close()
 end)
+```
 
 ## 完整示例：带完整错误处理的 API
 
@@ -1594,22 +1618,20 @@ time.cancel(timer)
 ### 8. 事务错误处理
 
 ```lua
-local tx<close>, err = db:begin()
-if not tx then
-    return nil, "无法开始事务"
-end
-
-local ok, err = silly.pcall(function()
-    -- 事务操作
-    tx:query("...")
-    tx:query("...")
-end)
-
-if ok then
-    tx:commit()
-else
-    tx:rollback()
-    return nil, err
+local function update_balance(db, id, amount)
+    local conn<close>, err = db:acquire()
+    if not conn then
+        return nil, err
+    end
+    local ok, err = conn:begin()
+    if not ok then
+        return nil, err
+    end
+    ok, err = conn:query("UPDATE accounts SET balance = balance + ? WHERE id = ?", amount, id)
+    if not ok then
+        return nil, err
+    end
+    return conn:commit()
 end
 ```
 
