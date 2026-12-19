@@ -11,6 +11,7 @@
 - `client.close()` to gracefully shut down pooled connections.
 
 ### Changed
+- MySQL now enforces `max_packet_size` on each incoming logical packet and raises the default from 1 MiB to 64 MiB.
 - Remove `silly.tls.ctx.free()` and let Lua garbage collection release TLS contexts.
 - TLS writes read fragment arrays directly, bypassing `__len` and `__index`.
 - C extensions use `silly_push_error(L, code)`; `silly_error_table()` is removed.

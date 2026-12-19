@@ -68,7 +68,7 @@ local mysql = require "silly.store.mysql"
     - `max_idle_conns`: `integer|nil` (可选) - 最大空闲连接数（默认 0）
     - `max_idle_time`: `integer|nil` (可选) - 连接最大空闲时间（秒），0 表示不限制（默认 0）
     - `max_lifetime`: `integer|nil` (可选) - 连接最大生命周期（秒），0 表示不限制（默认 0）
-    - `max_packet_size`: `integer|nil` (可选) - 最大数据包大小（字节），默认 1MB
+    - `max_packet_size`: `integer|nil` (可选) - 单个接收逻辑包的字节上限，按所有分片的有效载荷合计（默认 64 MiB）。查询结果按编码后的单行计算，整个结果集可以超过此上限。超限时驱动返回错误并丢弃连接。
 - **返回值**:
   - 成功: `pool` - MySQL 连接池对象
   - 失败: 从不失败（连接在首次查询时建立）
@@ -754,8 +754,8 @@ task.fork(function()
         max_idle_time = 600,
         -- 连接最多使用 1 小时
         max_lifetime = 3600,
-        -- 支持 16MB 数据包
-        max_packet_size = 16 * 1024 * 1024,
+        -- 单个接收逻辑包上限为 64 MiB
+        max_packet_size = 64 * 1024 * 1024,
     }
 
     -- 定期健康检查（演示运行 2 次）
@@ -915,7 +915,7 @@ task.fork(function()
         user = "root",
         password = "root",
         database = "test",
-        max_packet_size = 64 * 1024 * 1024,  -- 64MB
+        max_packet_size = 64 * 1024 * 1024,  -- 64 MiB
     }
 
     -- 创建表

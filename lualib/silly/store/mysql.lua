@@ -17,12 +17,12 @@ local strunpack = string.unpack
 local strpack = string.pack
 local setmetatable = setmetatable
 local tremove = table.remove
+local tconcat = table.concat
 local timenow = time.monotonic
 local pcall = silly.pcall
 
 local tcp_connect = tcp.connect
 local tcp_close = tcp.close
-local tcp_read = tcp.read
 local tcp_write = tcp.write
 
 local digest = hash.digest
@@ -65,7 +65,7 @@ local pmt
 --- @field user string
 --- @field password string
 --- @field charset string
---- @field max_packet_size number
+--- @field max_packet_size integer
 --- @field max_open_conns number
 --- @field max_idle_conns number
 --- @field max_idle_time number
@@ -85,7 +85,7 @@ local pmt
 --- @field max_lifetime number? #default 0
 --- @field database string? #default ""
 --- @field charset string? #default _default
---- @field max_packet_size number? #default 1024 * 1024
+--- @field max_packet_size integer? #maximum incoming logical packet in bytes, default 64 MiB
 --- @field compact_arrays boolean? #default false
 
 --- @class eof_packet {
@@ -215,24 +215,7 @@ local CHARSET_MAP = {
 	gb18030   = 248
 }
 
-local pkt_fmt_cache = setmetatable({}, {
-	__index = function(t, k)
-		local v = "<I3Bc" .. k
-		t[k] = v
-		return v
-	end
-})
-
-local prepare_pkt_cache = setmetatable({}, {
-	__index = function(t, sql)
-		local cmd = COM_STMT_PREPARE .. sql
-		local pkt = strpack(pkt_fmt_cache[#cmd], #cmd, 0, cmd)
-		t[sql] = pkt
-		return pkt
-	end
-})
-
-
+local MAX_PAYLOAD<const> = 0xffffff
 local ping_packet = strpack("<I3Bc1", 1, 0, COM_PING)
 local quit_packet = strpack("<I3Bc1", 1, 0, COM_QUIT)
 local begin_packet = strpack("<I3Bc6", 6, 0, COM_BEGIN)
@@ -315,37 +298,73 @@ end
 
 --- @param conn conn
 --- @param req string
---- @return string
+--- @return string|string[]
 local function compose_packet(conn, req)
-	local packet_no = conn.packet_no + 1
-	conn.packet_no = packet_no
+	local packet_no = (conn.packet_no + 1) % 256
 	local size = #req
-	return strpack(pkt_fmt_cache[size], size, packet_no, req)
+	if size < MAX_PAYLOAD then
+		conn.packet_no = packet_no
+		return strpack("<I3B", size, packet_no) .. req
+	end
+	local chunks = {}
+	local pos = 1
+	while size - pos + 1 >= MAX_PAYLOAD do
+		chunks[#chunks + 1] = strpack("<I3B", MAX_PAYLOAD, packet_no)
+		chunks[#chunks + 1] = sub(req, pos, pos + MAX_PAYLOAD - 1)
+		pos = pos + MAX_PAYLOAD
+		packet_no = (packet_no + 1) % 256
+	end
+	chunks[#chunks + 1] = strpack("<I3B", size - pos + 1, packet_no)
+	chunks[#chunks + 1] = sub(req, pos)
+	conn.packet_no = packet_no
+	return chunks
 end
 
 --- @param conn conn
 --- @return string?, string? error
 local function read_packet(conn)
 	local fd = conn.fd
-	local data, err = tcp_read(fd, 4)
-	if not data then
-		conn.is_broken = true
-		return nil, "Failed to receive packet header: " .. err
+	local remaining = conn.pool.max_packet_size
+	local chunks
+	while true do
+		local data, err = fd:read(4)
+		if not data then
+			conn.is_broken = true
+			return nil, "Failed to receive packet header: " .. err
+		end
+		local len, packet_no = strunpack("<I3B", data)
+		if packet_no ~= (conn.packet_no + 1) % 256 then
+			conn.is_broken = true
+			return nil, "Invalid packet sequence"
+		end
+		conn.packet_no = packet_no
+		if len > remaining then
+			conn.is_broken = true
+			return nil, "Packet exceeds max_packet_size"
+		end
+		remaining = remaining - len
+		if len > 0 then
+			data, err = fd:read(len)
+			if not data then
+				conn.is_broken = true
+				return nil, "Failed to read packet content: " .. err
+			end
+			if not chunks then
+				if len < MAX_PAYLOAD then
+					return data, nil
+				end
+				chunks = {}
+			end
+			chunks[#chunks + 1] = data
+		elseif not chunks then
+			conn.is_broken = true
+			return nil, "Empty packet"
+		end
+		if len < MAX_PAYLOAD then
+			return tconcat(chunks), nil
+		end
 	end
-	conn.packet_no = strbyte(data, 4)
-	local len, _ = strunpack("<I3", data, 1)
-	if len == 0 then
-		return nil, "Empty packet"
-	end
-	data, err = tcp_read(fd, len)
-	if not data then
-		conn.is_broken = true
-		return nil, "Failed to read packet content: " .. err
-	end
-	return data, nil
 end
-
-
 
 local zero_23 = strrep("\0", 23)
 
@@ -826,7 +845,8 @@ end
 --- @return stmt? stmt, err_packet? error
 local function prepare(conn, sql)
 	local ok, data, err
-	ok, err = conn.fd:write(prepare_pkt_cache[sql])
+	conn.packet_no = -1
+	ok, err = conn.fd:write(compose_packet(conn, COM_STMT_PREPARE .. sql))
 	if not ok then
 		return nil, protocol_error(conn, "failed to write prepare packet: " .. err)
 	end
@@ -1149,7 +1169,7 @@ local function pool_open(opts)
 		user = opts.user or "",
 		password = opts.password or "",
 		charset = strchar(CHARSET_MAP[opts.charset or "_default"]),
-		max_packet_size = opts.max_packet_size or (1024 * 1024), -- default 1 MB
+		max_packet_size = opts.max_packet_size or (64 * 1024 * 1024),
 		max_open_conns = opts.max_open_conns or 0,
 		max_idle_conns = opts.max_idle_conns or 0,
 		max_idle_time = opts.max_idle_time or 0,

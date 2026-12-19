@@ -68,7 +68,7 @@ Creates a new MySQL connection pool.
     - `max_idle_conns`: `integer|nil` (optional) - Maximum idle connections (default 0)
     - `max_idle_time`: `integer|nil` (optional) - Maximum idle time for connections (seconds), 0 means unlimited (default 0)
     - `max_lifetime`: `integer|nil` (optional) - Maximum connection lifetime (seconds), 0 means unlimited (default 0)
-    - `max_packet_size`: `integer|nil` (optional) - Maximum packet size (bytes), default 1MB
+    - `max_packet_size`: `integer|nil` (optional) - Maximum incoming logical packet size in bytes, summed across fragment payloads (default 64 MiB). For query results, the limit applies to each encoded row. The entire result set can be larger. The driver returns an error and discards the connection if the limit is exceeded.
 - **Returns**:
   - Success: `pool` - MySQL connection pool object
   - Failure: Never fails (connection established on first query)
@@ -754,8 +754,8 @@ task.fork(function()
         max_idle_time = 600,
         -- Connections last at most 1 hour
         max_lifetime = 3600,
-        -- Support 16MB packets
-        max_packet_size = 16 * 1024 * 1024,
+        -- Limit incoming logical packets to 64 MiB
+        max_packet_size = 64 * 1024 * 1024,
     }
 
     -- Periodic health check (demo runs 2 times)
@@ -915,7 +915,7 @@ task.fork(function()
         user = "root",
         password = "root",
         database = "test",
-        max_packet_size = 64 * 1024 * 1024,  -- 64MB
+        max_packet_size = 64 * 1024 * 1024,  -- 64 MiB
     }
 
     -- Create table

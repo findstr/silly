@@ -1737,6 +1737,124 @@ do
 		end)
 	end)
 
+	for i, size in ipairs({MAX_PAYLOAD - 1, MAX_PAYLOAD, MAX_PAYLOAD + 1}) do
+		testaux.case("Test 54." .. i .. ": Outgoing packet boundary " .. size, function()
+			withpeer(33160 + i, {max_packet_size = 64 * 1024 * 1024}, function(sock)
+				login(sock)
+				local data, first, last = readmessage(sock)
+				assert(#data == size and data:sub(1, 5) == "\x16DO '", "complete prepare payload")
+				assert(first == 0 and last == (size >= MAX_PAYLOAD and 1 or 0), "command fragments")
+				sendmessage(sock, string.pack("<BI4I2I2BI2", 0, 1, 0, 0, 0, 0), (last + 1) % 256)
+				assert(readmessage(sock):byte() == 0x17)
+				sendmessage(sock, OK_PACKET, 1)
+			end, function(pool)
+				local sql = "DO '" .. string.rep("x", size - 6) .. "'"
+				local result, err = pool:query(sql)
+				assert(result, err and err.message)
+			end)
+			collectgarbage("collect")
+		end)
+	end
+	for i, size in ipairs({MAX_PAYLOAD - 1, MAX_PAYLOAD, MAX_PAYLOAD + 1}) do
+		testaux.case("Test 54." .. (i + 3) .. ": Incoming packet boundary " .. size, function()
+			withpeer(33170 + i, nil, function(sock)
+				login(sock)
+				local cols = {column("payload", 253)}
+				preparepeer(sock, cols)
+				local seq = resulthead(sock, cols, 1)
+				local n = size - 6
+				local row = "\0\0\xfd" .. string.pack("<I3", n) .. string.rep("x", n - 1) .. "z"
+				seq = sendmessage(sock, row, seq)
+				sendmessage(sock, EOF_PACKET, seq)
+			end, function(pool)
+				local rows, err = pool:query("SELECT payload")
+				assert(rows, err and err.message)
+				testaux.asserteq(#rows[1].payload, size - 6, "Test 54: Complete logical row length")
+				testaux.asserteq(rows[1].payload:sub(-1), "z", "Test 54: Final fragment preserved")
+			end)
+			collectgarbage("collect")
+		end)
+	end
+
+	testaux.case("Test 54.7: Multiple full fragments wrap packet sequence", function()
+		local size = 2 * MAX_PAYLOAD
+		withpeer(33177, {max_packet_size = size}, function(sock)
+			login(sock)
+			local cols = {column("payload", 253)}
+			preparepeer(sock, cols)
+			local seq = resulthead(sock, cols, 1)
+			for _ = 1, 251 do
+				seq = sendmessage(sock, "\0\0\1s", seq)
+			end
+			assert(seq == 255, "large row begins at sequence 255")
+			local n = size - 11
+			local row = "\0\0\xfe" .. string.pack("<I8", n) .. string.rep("x", n - 1) .. "z"
+			seq = sendmessage(sock, row, seq)
+			assert(seq == 2, "two full fragments and empty terminator wrap through zero")
+			sendmessage(sock, EOF_PACKET, seq)
+		end, function(pool)
+			local rows, err = pool:query("SELECT payload")
+			assert(rows, err and err.message)
+			testaux.asserteq(#rows, 252, "Test 54.7: All rows preserved across sequence wrap")
+			testaux.asserteq(rows[1].payload, "s", "Test 54.8: Preceding row preserved")
+			testaux.asserteq(#rows[252].payload, size - 11, "Test 54.9: Full-size fragments reassembled")
+			testaux.asserteq(rows[252].payload:sub(-1), "z", "Test 54.10: Final data byte preserved")
+		end)
+		collectgarbage("collect")
+	end)
+
+	testaux.case("Test 54.8: Reject an oversized packet before reading its payload", function()
+		withpeer(33178, {max_packet_size = 128}, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			assert(sock:write(string.pack("<I3B", 129, 1)))
+		end, function(pool)
+			local result, err = pool:ping()
+			testaux.asserteq(result, nil, "Test 54.8: Reject oversized response")
+			testaux.assertcontains(err.message, "max_packet_size", "Test 54.8: Reject at the header")
+			testaux.asserteq(pool.open_count, 0, "Test 54.8: Discard the session with unread data")
+		end)
+	end)
+
+	testaux.case("Test 54.11: Reject a fragmented packet one byte over the default limit", function()
+		withpeer(33179, nil, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			local chunk = string.rep("x", MAX_PAYLOAD)
+			for seq = 1, 4 do
+				assert(sock:write({string.pack("<I3B", MAX_PAYLOAD, seq), chunk}))
+			end
+			-- Four full fragments leave four bytes below the 64 MiB limit.
+			assert(sock:write(string.pack("<I3B", 5, 5)))
+		end, function(pool)
+			testaux.asserteq(pool.max_packet_size, 64 * 1024 * 1024, "Test 54.11: Default packet limit")
+			local result, err = pool:ping()
+			testaux.asserteq(result, nil, "Test 54.11: Reject the oversized logical packet")
+			testaux.assertcontains(err.message, "max_packet_size", "Test 54.11: Reject at fifth header")
+			testaux.asserteq(pool.open_count, 0, "Test 54.11: Discard the connection")
+		end)
+	end)
+
+	testaux.case("Test 55.2: Closed sessions do not retain SQL packets globally", function()
+		withpeer(33157, {max_idle_conns = 0}, function(sock)
+			login(sock)
+			preparepeer(sock, {})
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			collectgarbage("collect")
+			collectgarbage("collect")
+			local before = collectgarbage("count")
+			for i = 1, 24 do
+				local sql = "DO '" .. string.rep("x", 65536) .. i .. "'"
+				assert(pool:query(sql))
+			end
+			collectgarbage("collect")
+			collectgarbage("collect")
+			local retained = collectgarbage("count") - before
+			testaux.assertlt(retained, 512, "Test 55.2: 1.5MB of one-shot SQL is collectible")
+		end)
+	end)
+
 	testaux.case("Test 56: Initial ERR packets preserve messages without SQLSTATE", function()
 		local packet = "\xff" .. string.pack("<I2", 1040) .. "Too many connections"
 		local err = mysqlc.parse_err_packet(packet)
@@ -1799,6 +1917,23 @@ do
 			assert(pool:ping())
 			testaux.asserteq(attempts, 2, "Test 57.7: Next request uses fresh session")
 		end)
+	end)
+
+	testaux.case("Test 58: Large bound parameters use eight-byte length encoding", function()
+		local size = 0x1000000
+		withpeer(33181, {max_packet_size = 64 * 1024 * 1024}, function(sock)
+			login(sock)
+			local packet = preparepeer(sock, {}, 2)
+			assert(#packet == size + 25, "complete execute payload")
+			assert(packet:sub(11, 17) == "\2\1\15\0\6\0\xfe", "parameter metadata and length marker")
+			assert(string.unpack("<I8", packet, 18) == size, "eight-byte length")
+			assert(packet:sub(26, 26) == "x" and packet:sub(-1) == "z", "complete parameter bytes")
+			sendmessage(sock, OK_PACKET, 2)
+		end, function(pool)
+			local result, err = pool:query("DO ?, ?", string.rep("x", size - 1) .. "z", nil)
+			assert(result, err and err.message)
+		end)
+		collectgarbage("collect")
 	end)
 
 	testaux.case("Test 59: Length-encoded integers distinguish NULL and truncation", function()

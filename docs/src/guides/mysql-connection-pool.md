@@ -83,7 +83,7 @@ local pool = mysql.open {
     max_idle_conns = 5,     -- 最大空闲连接数（0 = 无限制）
     max_idle_time = 600,    -- 空闲连接超时时间（秒，0 = 不超时）
     max_lifetime = 3600,    -- 连接最大生命周期（秒，0 = 不限制）
-    max_packet_size = 1024 * 1024,  -- 最大数据包大小（字节）
+    max_packet_size = 64 * 1024 * 1024,  -- 单个接收逻辑包的字节上限（默认 64 MiB）
 }
 ```
 
