@@ -394,7 +394,7 @@ do
 end
 
 -- Test 7: Prepared statement encoding (lcompose_stmt_execute)
-do
+testaux.case("Test 7: Prepared statement encoding (lcompose_stmt_execute)", function()
 	local params = {0xFFFFFFFFFF, nil, 3.14, "hello", true}
 	local expected = string.char(
 		0x17,                   -- COM_STMT_EXECUTE
@@ -417,7 +417,7 @@ do
 	)
 	local stmt = mysqlc.compose_stmt_execute(1, 5, 0, table.unpack(params, 1, 5))
 	testaux.asserteq(stmt, expected, "Test 7: compose_stmt_execute")
-end
+end)
 
 -------- silly.store.mysql test
 
@@ -1470,3 +1470,34 @@ do
 	pool:query("DROP TABLE IF EXISTS test_autorollback")
 	pool:close()
 end
+
+-- Test 42.1: Parameter metadata survives payload buffer growth
+testaux.case("Test 42.1: Parameter metadata survives payload buffer growth", function()
+	local first = string.rep("a", 20000)
+	local second = string.rep("b", 100000)
+	local packet = mysqlc.compose_stmt_execute(0x12345678, 12, 0,
+		first, nil, -2, 1.5, true, second, false, "", 7, nil, "tail", nil)
+	-- The first payload moves the initial buffer; the second forces another growth.
+	-- NULL parameters 2, 10 and 12 set bits 1, 9 and 11 respectively.
+	local expected = "\x17\x78\x56\x34\x12\x00\x01\x00\x00\x00" ..
+		"\x02\x0a\x01" ..
+		"\x0f\x00\x06\x00\x08\x00\x05\x00\x01\x00\x0f\x00" ..
+		"\x01\x00\x0f\x00\x08\x00\x06\x00\x0f\x00\x06\x00" ..
+		"\xfc\x20\x4e" .. first ..
+		"\xfe\xff\xff\xff\xff\xff\xff\xff" ..
+		"\x00\x00\x00\x00\x00\x00\xf8\x3f\x01" ..
+		"\xfd\xa0\x86\x01" .. second ..
+		"\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x04tail"
+	testaux.asserteq(packet, expected, "Test 42.1: Complete mixed-parameter wire packet")
+end)
+
+-- Test 42.2: The parameter type array can itself grow the buffer
+testaux.case("Test 42.2: NULL bitmap survives parameter metadata growth", function()
+	local params = {}
+	-- 5000 parameters are valid for COM_STMT_EXECUTE. Their 10000-byte type
+	-- array moves the buffer after its 625-byte NULL bitmap was reserved.
+	local packet = mysqlc.compose_stmt_execute(1, 5000, 0, table.unpack(params, 1, 5000))
+	local expected = "\x17\x01\x00\x00\x00\x00\x01\x00\x00\x00" ..
+		string.rep("\xff", 625) .. "\x01" .. string.rep("\x06\x00", 5000)
+	testaux.asserteq(packet, expected, "Test 42.2: Complete all-NULL wire packet")
+end)
