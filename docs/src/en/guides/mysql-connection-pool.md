@@ -85,10 +85,11 @@ local db = mysql.open {
 
     -- Connection pool parameters
     max_open_conns = 20,    -- Maximum open connections (0 = unlimited)
-    max_idle_conns = 5,     -- Maximum idle connections (0 = unlimited)
+    max_idle_conns = 5,     -- Maximum idle connections (0 keeps none)
     max_idle_time = 600000, -- Idle connection timeout (milliseconds, 0 = no timeout)
     max_lifetime = 3600000, -- Maximum connection lifetime (milliseconds, 0 = unlimited)
     max_packet_size = 64 * 1024 * 1024,  -- Maximum incoming logical packet size in bytes (default 64 MiB)
+    max_stmts = 128,  -- Cached statements per physical connection, 0 disables caching
 }
 ```
 
@@ -1190,7 +1191,11 @@ local users = db:query("SELECT * FROM users WHERE id IN (" .. ids .. ")")
 
 ### 3. Prepared Statement Caching
 
-The statement cache belongs to a physical connection. Check out one connection to reuse a statement across a series of queries.
+Each physical connection has its own cache. Calls to `db:query()` can reuse a statement only if they use the same connection.
+With the default `max_idle_conns = 0`, the pool closes a returned connection if no one is waiting for it. Set a positive idle limit to keep connections and their caches between requests.
+
+At the default `max_stmts = 128`, ten open connections can cache up to 1,280 statements on the server.
+Use `db:acquire()` when several queries need to run on the same connection.
 
 ```lua
 local function lookup_users(db, ids)

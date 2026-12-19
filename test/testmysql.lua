@@ -2104,6 +2104,56 @@ hQIDAQAB
 		end)
 	end)
 
+	testaux.case("Test 55: Statement cache releases evicted server statements", function()
+		withpeer(33155, {max_stmts = 2}, function(sock)
+			login(sock)
+			for id = 1, 2 do
+				preparepeer(sock, {}, 0, id)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+			for id = 2, 3 do
+				local cmd, seq = readmessage(sock)
+				assert(seq == 0 and cmd:byte() == 0x17 and string.unpack("<I4", cmd, 2) == 1,
+					"reuse statement 1 and keep it most recently used")
+				sendmessage(sock, OK_PACKET, 1)
+				cmd, seq = readmessage(sock)
+				assert(seq == 0 and cmd == string.pack("<BI4", 0x19, id), "evict LRU before prepare")
+				cmd = preparepeer(sock, {}, 0, id + 1)
+				assert(string.unpack("<I4", cmd, 2) == id + 1, "execute the new statement")
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(db)
+			assert(db:query("DO 1"))
+			do
+				local conn<close> = assert(db:acquire())
+				assert(conn:query("DO 2"))
+				assert(conn:query("DO 1"))
+			end
+			assert(db:query("DO 3"))
+			assert(db:query("DO 1"))
+			assert(db:query("DO 2")) -- Prepare the evicted SQL again.
+		end)
+	end)
+
+	testaux.case("Test 55.1: Zero statement capacity disables caching", function()
+		local closed = channel.new()
+		withpeer(33156, {max_stmts = 0}, function(sock)
+			login(sock)
+			for id = 1, 2 do
+				preparepeer(sock, {}, 0, id)
+				sendmessage(sock, OK_PACKET, 1)
+				local cmd, seq = readmessage(sock)
+				assert(seq == 0 and cmd == string.pack("<BI4", 0x19, id),
+					"uncached statement is closed after execution")
+			end
+			closed:push(true)
+		end, function(db)
+			assert(db:query("DO 1"))
+			assert(db:query("DO 1"))
+			testaux.await(closed, "uncached statements released")
+		end)
+	end)
+
 	testaux.case("Test 55.2: Closed sessions do not retain SQL packets globally", function()
 		withpeer(33157, {max_idle_conns = 0}, function(sock)
 			login(sock)
@@ -2122,6 +2172,54 @@ hQIDAQAB
 			local retained = collectgarbage("count") - before
 			testaux.assertlt(retained, 512, "Test 55.2: 1.5MB of one-shot SQL is collectible")
 		end)
+	end)
+
+	testaux.case("Test 55.3: Failed prepare does not corrupt cache eviction state", function()
+		withpeer(33158, {max_stmts = 1}, function(sock)
+			login(sock)
+			preparepeer(sock, {}, 0, 1)
+			sendmessage(sock, OK_PACKET, 1)
+			local closed = readmessage(sock)
+			assert(closed:byte() == 0x19 and string.unpack("<I4", closed, 2) == 1,
+				"old statement evicted")
+			assert(readmessage(sock):byte() == 0x16)
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1064) .. "#42000Syntax error", 1)
+			preparepeer(sock, {}, 0, 2)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			assert(db:query("DO 1"))
+			local result, err = db:query("invalid SQL")
+			testaux.asserteq(result, nil, "Test 55.3: Failed prepare returns no result")
+			testaux.asserteq(err.errno, 1064, "Test 55.4: Preserve prepare error")
+			assert(db:query("DO 2"))
+		end)
+	end)
+
+	testaux.case("Test 55.4: Uncached statements are closed after an execution error", function()
+		withpeer(33159, {max_stmts = 0}, function(sock)
+			login(sock)
+			preparepeer(sock, {}, 0, 7)
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1062) .. "#23000Duplicate entry", 1)
+			assert(readmessage(sock) == string.pack("<BI4", 0x19, 7), "close after ERR")
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			local result, err = db:query("INSERT INTO t VALUES (1)")
+			testaux.asserteq(result, nil, "Test 55.4: Execution failed")
+			testaux.asserteq(err.errno, 1062, "Test 55.4: Preserve the execution error")
+			assert(db:ping())
+		end)
+	end)
+
+	testaux.case("Test 55.5: Statement cache capacity defaults to 128 and rejects invalid values", function()
+		local db = opendb()
+		testaux.asserteq(db.max_stmts, 128, "Test 55.5: Default statement limit")
+		db:close()
+		for _, limit in ipairs({-1, 1.5, false}) do
+			assert_error(function()
+				opendb {max_stmts = limit}
+			end, "max_stmts", "Test 55.5: Reject invalid statement limit")
+		end
 	end)
 
 	testaux.case("Test 56: Initial ERR packets preserve messages without SQLSTATE", function()
@@ -2491,6 +2589,40 @@ hQIDAQAB
 		end)
 	end)
 
+	testaux.case("Test 65: Failed statement release preserves the executed result", function()
+		local errno = require "silly.errno"
+		local attempts = 0
+		withpeer(33191, {max_stmts = 0}, function(sock)
+			attempts = attempts + 1
+			login(sock)
+			if attempts == 1 then
+				preparepeer(sock, {}, 0, 1)
+				sendmessage(sock, "\0\1\7\2\0\0\0", 1)
+			else
+				assert(readmessage(sock) == "\x0e")
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(db)
+			local conn = assert(db:acquire())
+			local sock = conn.session.sock
+			local write = sock.write
+			function sock:write(data)
+				if type(data) == "string" and data:byte(5) == 0x19 then
+					return false, errno.CLOSED
+				end
+				return write(self, data)
+			end
+			local result, err = conn:query("INSERT INTO t VALUES (1)")
+			assert(result, err and err.message)
+			testaux.asserteq(result.affected_rows, 1, "Test 65.1: Acknowledged write is reported")
+			testaux.asserteq(result.last_insert_id, 7, "Test 65.2: OK packet is preserved")
+			conn:close()
+			testaux.asserteq(db.open_count, 0, "Test 65.3: Retire the failed session")
+			assert(db:ping())
+			testaux.asserteq(attempts, 2, "Test 65.4: Next request uses a fresh session")
+		end)
+	end)
+
 	testaux.case("Test 66: Negative max_open_conns keeps the pool unlimited", function()
 		withpeer(33195, {max_open_conns = -1}, function(sock)
 			login(sock)
@@ -2662,7 +2794,10 @@ hQIDAQAB
 	end)
 
 	testaux.case("Test 75: Prepare validates discarded metadata", function()
+		local interrupted = "\xff" .. string.pack("<I2", 1317) .. "#70100Interrupted"
 		local cases = {
+			{params = 1, fields = 0, data = interrupted, err = "Interrupted"},
+			{params = 0, fields = 1, data = column("v"), eof = interrupted, err = "Interrupted"},
 			{params = 1, fields = 0, data = column("?"):sub(1, -2), err = "parse_column_def"},
 			{params = 0, fields = 1, data = column("v"):sub(1, -2), err = "parse_column_def"},
 			{params = 0, fields = 1, data = column("v"), eof = EOF_PACKET .. "\0",
@@ -2843,5 +2978,52 @@ hQIDAQAB
 		testaux.asserteq(conn, nil, "Test 89.1: A closed database returns no connection")
 		testaux.asserteq(err.type, "ERR", "Test 89.1: Return a structured error")
 		testaux.asserteq(err.message, "pool is closed", "Test 89.1: Preserve the close error")
+	end)
+
+	testaux.case("Test 90: Uncached statements close on argument errors", function()
+		withpeer(33213, {max_stmts = 0}, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\x16SELECT ?")
+			sendmessage(sock, string.pack("<BI4I2I2BI2", 0, 42, 0, 1, 0, 0), 1)
+			sendmessage(sock, column("?", 253), 2)
+			sendmessage(sock, EOF_PACKET, 3)
+			assert(readmessage(sock) == string.pack("<BI4", 0x19, 42), "release after encoding error")
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			local conn<close> = assert(db:acquire())
+			assert_error(function()
+				conn:query("SELECT ?", {})
+			end, "invalid parameter type", "Test 90.1: Fail before EXECUTE")
+			assert(conn:ping())
+		end)
+	end)
+
+	testaux.case("Test 91: Failed eviction prevents the replacement PREPARE", function()
+		local errno = require "silly.errno"
+		local closed = channel.new()
+		withpeer(33214, {max_stmts = 1}, function(sock)
+			login(sock)
+			preparepeer(sock, {}, 0, 1)
+			sendmessage(sock, OK_PACKET, 1)
+			local data, err = sock:read(1, 3000)
+			closed:push({data, err})
+		end, function(db)
+			local conn = assert(db:acquire())
+			assert(conn:query("DO 1"))
+			local sock = conn.session.sock
+			function sock:write(data)
+				assert(data == string.pack("<I3BBI4", 5, 0, 0x19, 1), "release before prepare")
+				return false, errno.CLOSED
+			end
+			local result, err = conn:query("DO 2")
+			testaux.asserteq(result, nil, "Test 91.1: Cannot free the slot")
+			testaux.assertcontains(err.message, "failed to close statement",
+				"Test 91.2: Report close error")
+			conn:close()
+			testaux.asserteq(db.open_count, 0, "Test 91.3: Destroy the failed session")
+			local peer = testaux.await(closed, "peer saw the failed session close")
+			assert(not peer[1] and peer[2] == errno.EOF, "no replacement command")
+		end)
 	end)
 end

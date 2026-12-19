@@ -85,10 +85,11 @@ local db = mysql.open {
 
     -- 连接池参数
     max_open_conns = 20,    -- 最大打开连接数（0 = 无限制）
-    max_idle_conns = 5,     -- 最大空闲连接数（0 = 无限制）
+    max_idle_conns = 5,     -- 最大空闲连接数（0 表示不保留空闲连接）
     max_idle_time = 600000, -- 空闲连接超时时间（毫秒，0 = 不超时）
     max_lifetime = 3600000, -- 连接最大生命周期（毫秒，0 = 不限制）
     max_packet_size = 64 * 1024 * 1024,  -- 单个接收逻辑包的字节上限（默认 64 MiB）
+    max_stmts = 128,  -- 每条物理连接的语句缓存上限，0 表示禁用缓存
 }
 ```
 
@@ -1190,7 +1191,11 @@ local users = db:query("SELECT * FROM users WHERE id IN (" .. ids .. ")")
 
 ### 3. 预处理语句缓存
 
-每条物理连接独立缓存预处理语句。需要连续复用同一条语句时，先借出一条连接。
+每条物理连接独立缓存预处理语句。多次调用 `db:query()` 时，只有借到同一条连接才能复用它的缓存。
+`max_idle_conns` 默认为 0。没有协程等待时，连接归还后就会关闭。要跨请求保留连接及其缓存，可将 `max_idle_conns` 设为正数。
+
+按默认的 `max_stmts = 128` 计算，10 条连接最多可在服务端缓存 1,280 条语句。
+需要在同一条连接上连续执行查询时，使用 `db:acquire()`。
 
 ```lua
 local function lookup_users(db, ids)

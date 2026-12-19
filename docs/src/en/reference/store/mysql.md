@@ -73,6 +73,7 @@ Create a database client (`db`) that owns a connection pool. Coroutines can shar
     - `max_idle_time`: `integer|nil` (optional) - Maximum idle time for connections (milliseconds), 0 means unlimited (default 0)
     - `max_lifetime`: `integer|nil` (optional) - Maximum connection lifetime (milliseconds), 0 means unlimited (default 0)
     - `max_packet_size`: `integer|nil` (optional) - Maximum incoming logical packet size in bytes, summed across fragment payloads (default 64 MiB). For query results, the limit applies to each encoded row. The entire result set can be larger. The driver returns an error and discards the connection if the limit is exceeded.
+    - `max_stmts`: `integer|nil` (optional) - Maximum cached statements per physical connection (default 128). Use a non-negative integer. Set it to 0 to disable caching.
 - **Returns**:
   - A database client (`db`). It opens connections on demand when you call `db:ping()`, `db:query()` or `db:acquire()`.
 - **Example**:
@@ -1403,10 +1404,12 @@ end)
 
 ### 7. Prepared Statement Caching
 
-Each physical connection caches its own prepared statements. Reuse a connection to run the same SQL with different parameters.
+Each physical connection caches prepared statements by SQL text. Changing only the bound values reuses the cached statement. Returning the connection to the pool preserves its cache as long as the connection stays open.
+When the cache is full, the driver closes the least recently used statement on the server before preparing a new one. With `max_stmts = 0`, the driver prepares each statement and closes it after execution.
+
+The example runs queries 1, 2, 1 and 3 on one connection. Reusing query 1 makes query 2 the one evicted when query 3 arrives.
 
 ```lua validate
-local silly = require "silly"
 local mysql = require "silly.store.mysql"
 local task = require "silly.task"
 
@@ -1415,7 +1418,7 @@ task.fork(function()
         addr = "127.0.0.1:3306",
         user = "root",
         password = "root",
-        database = "test",
+        max_stmts = 2,
     }
 
     local conn<close>, err = db:acquire()
@@ -1425,20 +1428,15 @@ task.fork(function()
         return
     end
 
-    conn:query("CREATE TEMPORARY TABLE cache_test (id INT, val INT)")
-
-    -- First execution: Prepare statement
-    conn:query("INSERT INTO cache_test VALUES (?, ?)", 1, 100)
-
-    -- Subsequent executions: Reuse prepared statement (faster)
-    for i = 2, 100 do
-        conn:query("INSERT INTO cache_test VALUES (?, ?)", i, i * 100)
+    local sql = {"SELECT ? AS n", "SELECT ? + 1 AS n", "SELECT ? * 2 AS n"}
+    for i, index in ipairs({1, 2, 1, 3}) do
+        local rows, err = conn:query(sql[index], i)
+        if not rows then
+            print(err.message)
+            break
+        end
+        print(rows[1].n)
     end
-
-    -- Different SQL creates new prepared statement
-    conn:query("SELECT * FROM cache_test WHERE id = ?", 1)
-    conn:query("SELECT * FROM cache_test WHERE val > ?", 500)
-
     db:close()
 end)
 ```
@@ -1500,7 +1498,7 @@ end)
 
 ### 1. Use Prepared Statements
 
-The driver prepares a statement once for each distinct SQL string on a given connection.
+Use bound parameters to keep the SQL text identical across calls.
 
 ```lua validate
 local time = require "silly.time"
@@ -1522,12 +1520,22 @@ task.fork(function()
         return
     end
 
-    conn:query("CREATE TEMPORARY TABLE perf_test (id INT, val INT)")
+    local ok, err = conn:query("CREATE TEMPORARY TABLE perf_test (id INT, val INT)")
+    if not ok then
+        db:close()
+        print(err.message)
+        return
+    end
 
     -- Efficient: SQL is identical, reuses prepared statement
     local start = time.monotonic()
     for i = 1, 1000 do
-        conn:query("INSERT INTO perf_test VALUES (?, ?)", i, i * 10)
+        ok, err = conn:query("INSERT INTO perf_test VALUES (?, ?)", i, i * 10)
+        if not ok then
+            db:close()
+            print(err.message)
+            return
+        end
     end
     local elapsed = time.monotonic() - start
     print(string.format("Prepared statement: %.2f ms", elapsed))
