@@ -473,22 +473,30 @@ static int lparse_row_data_binary(lua_State *L)
 static inline void add_params(luaL_Buffer *b, int arg_start, int arg_num)
 {
 	lua_Integer null_count;
+	size_t null_offset;
+	size_t types_offset;
 	uint8_t *null_map;
 	uint8_t *types_buf;
 	// null map
 	null_count = (arg_num + 7) / 8;
+	null_offset = luaL_bufflen(b);
 	null_map = (uint8_t *)luaL_prepbuffsize(b, null_count);
 	luaL_addsize(b, null_count);
 	memset(null_map, 0, null_count);
 	// send server type
 	luaL_addchar(b, 0x01);
+	types_offset = luaL_bufflen(b);
 	types_buf = (uint8_t *)luaL_prepbuffsize(b, arg_num * 2);
 	luaL_addsize(b, arg_num * 2);
 	memset(types_buf, 0, arg_num * 2);
 	// byte<1> field type, byte<1> param flags
 	for (lua_Integer i = 0; i < arg_num; i++) {
+		uint8_t *base;
 		int stk = i + arg_start;
 		int type = lua_type(b->L, stk);
+		base = (uint8_t *)luaL_buffaddr(b);
+		null_map = base + null_offset;
+		types_buf = base + types_offset;
 		switch (type) {
 		case LUA_TNUMBER:
 			if (lua_isinteger(b->L, stk)) {
@@ -528,7 +536,7 @@ static int lcompose_stmt_execute(lua_State *L)
 	lua_Integer cursor_type = luaL_checkinteger(L, 3);
 	lua_Integer arg_num = lua_gettop(L) - arg_start + 1;
 	if (arg_num != param_count) {
-		return luaL_error(L, "require param_count: %d get arg_num: %d",
+		return luaL_error(L, "require param_count: %I get arg_num: %I",
 				  param_count, arg_num);
 	}
 	luaL_buffinit(L, &b);
