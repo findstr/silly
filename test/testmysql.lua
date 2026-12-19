@@ -1,28 +1,12 @@
-local wg = require "silly.sync.waitgroup"
 local mysql = require "silly.store.mysql"
 local mysqlc = require "silly.store.mysql.c"
 local testaux = require "test.testaux"
 local silly = require "silly"
 local time = require "silly.time"
-local task = require "silly.task"
 local channel = require "silly.sync.channel"
 local pcall = silly.pcall
-
-local function forkresult(fn)
-	local started, done = channel.new(), channel.new()
-	task.fork(function()
-		started:push(true)
-		done:push(table.pack(pcall(fn)))
-	end)
-	testaux.await(started, "MySQL request started")
-	return done
-end
-
-local function awaitresult(done, label)
-	local result = testaux.await(done, label)
-	assert(result[1], result[2])
-	return table.unpack(result, 2, result.n)
-end
+local forkresult = testaux.forkresult
+local awaitresult = testaux.awaitresult
 
 local function assert_error(fn, reason, label)
 	local ok, err = pcall(fn)
@@ -447,1023 +431,22 @@ testaux.case("Test 7: Prepared statement encoding (lcompose_stmt_execute)", func
 	testaux.asserteq(stmt, expected, "Test 7: compose_stmt_execute")
 end)
 
--------- silly.store.mysql test
-
--- Test 8: create `test` database
-testaux.case("Test 8: create `test` database", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-	}
-	local res, err = db:query("DROP DATABASE IF EXISTS test")
-	testaux.assertneq(res, nil, "Test 8.1: drop `test` database." .. (err and err.message or ""))
-	local res, err = db:query("CREATE DATABASE IF NOT EXISTS test")
-	testaux.assertneq(res, nil, "Test 8.2: create `test` database")
-	db:close()
+-- The live cases moved to test/integration/testmysql.lua.
+-- Tests 8-10 are now 1-3, 12-14 are 4-6, 16-39 are 7-30, and 41 is 31.
+-- Local cases keep their numbers. Tests that need a peer follow the packet tests.
+testaux.case("Test 17: Read a 1024-byte field with a two-byte length", function()
+	local data = string.rep("a\0", 512)
+	local packet = "\0\0\xfc" .. string.pack("<I2", #data) .. data .. "\x2a"
+	local row = assert(mysqlc.parse_row_data_binary(packet, {{"data", 253, 0}, {"tail", 1, 0}}))
+	testaux.asserteq(row.data, data, "Test 17.1: Keep embedded zeros")
+	testaux.asserteq(row.tail, 42, "Test 17.2: Read the next field")
 end)
 
--- Test 9: Basic connection tests
-testaux.case("Test 9: Basic connection tests", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 3,
-		max_open_conns = 5
-	}
-
-	-- Test basic query
-	local res, err = db:query("SELECT 1+1 as result")
-	assert(res, err)
-	testaux.asserteq(res[1].result, 2, "Test 9.1: Basic query should return 2")
-
-	-- Test invalid SQL handling
-	res, err = db:query("SELECT * FROM non_existent_table")
-	assert(err)
-	testaux.asserteq(err.message:find("doesn't exist") ~= nil, true, "Test 9.2: Should handle invalid table name")
-
-	-- Test connection pool capacity
-	local queries = {}
-	local wg  = wg.new()
-	for i=1,5 do
-		wg:fork(function()
-			local res, err = db:query("SELECT SLEEP(0.1)")
-			assert(res, err)
-			queries[#queries+1] = res
-		end)
-	end
-	wg:wait()
-	testaux.asserteq(#queries, 5, "Test 9.3: Should complete all concurrent queries")
-	db:close()
-end)
-
-
--- Test 10: invalid authentication
-testaux.case("Test 10: invalid authentication", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "invalid_user",
-		password = "wrong_pass",
-	}
-	local res, err = db:ping()
-	db:close()
-	assert(err)
-	testaux.asserteq(res, nil, "Test 10: Should handle invalid credentials")
-	testaux.asserteq(err.message:find("Access denied") ~= nil, true, "Test 10: Should handle invalid credentials")
-end)
-
--- Test 11: Connection timeout
-testaux.case("Test 11: Connection timeout", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:0001", -- Invalid address
-		connect_timeout = 1,
-		user = "root",
-		password = "root",
-	}
-	local res, err = db:ping()
-	assert(err)
-	local errno = require "silly.errno"
-	local f = err.message:find(errno.CONNREFUSED, 1, true) or err.message:find(errno.TIMEDOUT, 1, true)
-	testaux.asserteq(f ~= nil, true, "Test 11: Should handle connection timeout:" .. err.message)
-	db:close()
-end)
-
--- Test 12: Connection pool lifecycle tests
-testaux.case("Test 12: Connection pool lifecycle tests", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		max_idle_conns = 2,
-		max_idle_time = 1000,
-		max_lifetime = 3000,
-	}
-
-	-- Test idle connection reuse
-	db:query("SELECT 1") -- Create initial connection
-	testaux.asserteq(#db.idle_sessions, 1, "Test 12.1: Should return connection to pool after query")
-
-	-- Test idle timeout
-	time.sleep(2500)
-	testaux.asserteq(#db.idle_sessions, 0, "Test 12.2: Should clean up idle connections after timeout")
-
-	-- Test max lifetime
-	db:query("SELECT 1") -- Create new connection
-	time.sleep(4000)
-	local res, err = db:query("SELECT 1")
-	testaux.asserteq(not err, true, "Test 12.3: Should automatically renew expired connections")
-	db:close()
-end)
-
--- Test 13: Concurrency stress test
-testaux.case("Test 13: Concurrency stress test", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		max_open_conns = 3
-	}
-	local wg = wg.new()
-	local concurrent = 5
-	local queries = {}
-	for i=1,concurrent do
-		wg:fork(function()
-			local res, err = db:query("SELECT SLEEP(0.2)")
-			assert(res, err)
-			queries[#queries+1] = res
-		end)
-	end
-	local start = time.now()
-	wg:wait()
-	local duration = time.now() - start
-
-	testaux.asserteq(#queries, concurrent, "Test 13: Should complete all concurrent requests")
-	testaux.asserteq(duration >= 0.4 * 1000, true, "Test 13: Should throttle connections (max_open_conns=3 for 5 requests)")
-	db:close()
-end)
-
--- Test 14: Prepared statement tests
-testaux.case("Test 14: Prepared statement tests", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,  -- ensure connection reuse
-		max_open_conns = 1   -- force use single connection
-	}
-
-	-- Get connection
-	local res, err = db:query("SELECT 1")
-	testaux.assertneq(res, nil, "Test 14.1: Should get connection")
-
-	-- Create temp table
-	local res, err = db:query([[
-		CREATE TEMPORARY TABLE test_users (
-			id INT PRIMARY KEY,
-			name VARCHAR(50)
-		)
-	]])
-	testaux.asserteq(not err, true, "Test 14.2: Should create temp table")
-
-	-- Parameterized query
-	res, err = db:query("INSERT INTO test_users VALUES (?, ?)", 1, "Alice")
-	assert(res, err)
-	testaux.asserteq(res.affected_rows, 1, "Test 14.3: Should insert data with prepared statement")
-
-	res, err = db:query("SELECT name FROM test_users WHERE id = ?", 1)
-	assert(res, err)
-	testaux.asserteq(res[1].name, "Alice", "Test 14.4: Should retrieve data with prepared statement")
-
-	-- Explicitly clean up connection
-	db:query("DROP TEMPORARY TABLE test_users")
-	db:close()
-end)
-
--- Test 15 uses the protocol peer below.
-
--- Test 16: test mysql query table field
-testaux.case("Test 16: test mysql query table field", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	local res, err = db:query("CREATE TEMPORARY TABLE IF NOT EXISTS test_users (id INT PRIMARY KEY, name VARCHAR(50))")
-	testaux.assertneq(res, nil, "Test 16: Should create table")
-
-	local res, err = db:query("INSERT INTO test_users VALUES (1, 'Alice')")
-	assert(res, err)
-	testaux.asserteq(res.affected_rows, 1, "Test 16: Should insert 1 row")
-
-	local res, err = db:query("INSERT INTO test_users VALUES (2, 'Bob')")
-	testaux.assertneq(res, nil, "Test 16: Should insert data")
-
-	local res, err = db:query("SELECT * FROM test_users")
-	testaux.assertneq(res, nil, "Test 16: Should return data")
-	testaux.asserteq(#res, 2, "Test 16: Should return 1 row")
-	db:close()
-end)
-
-
--- Test 17: Insert and retrieve large field values (1024 bytes)
-testaux.case("Test 17: Insert and retrieve large field values (1024 bytes)", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	local res, err = db:query([[
-		CREATE TEMPORARY TABLE IF NOT EXISTS big_data_test
-		(id INT PRIMARY KEY, data VARCHAR(1024))
-	]])
-	testaux.assertneq(res, nil, "Test 17: Should create table")
-
-	local big_data = string.rep("D", 1024)
-	local res, err = db:query("INSERT INTO big_data_test VALUES (1, ?)", big_data)
-	testaux.assertneq(res, nil, "Test 17.1: Should insert big data")
-	assert(res)
-	testaux.asserteq(res.affected_rows, 1, "Test 17.2: Should affect 1 row")
-
-	local res, err = db:query("SELECT data FROM big_data_test WHERE id = 1")
-	testaux.assertneq(res, nil, "Test 17.3: Should retrieve big data")
-	assert(res)
-	testaux.asserteq(#res[1].data, 1024, "Test 17.4: Should maintain data length")
-
-	db:close()
-end)
-
-
--- Test 18: Handle very large field values (65536 bytes)
-testaux.case("Test 18: Handle very large field values (65536 bytes)", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	local res, err = db:query([[
-		CREATE TEMPORARY TABLE IF NOT EXISTS huge_data_test
-		(id INT PRIMARY KEY, data TEXT(65540))
-	]])
-	testaux.assertneq(res, nil, "Test 18: Should create table")
-
-	local huge_data = string.rep("F", 65536)
-	local res, err = db:query("INSERT INTO huge_data_test VALUES (1, ?)", huge_data)
-	testaux.assertneq(res, nil, "Test 18.1: Should insert huge data")
-	assert(res)
-	testaux.asserteq(res.affected_rows, 1, "Test 18.2: Should affect 1 row")
-	db:close()
-end)
-
--- Test 19: Verify OK packet message contains changed rows info
-testaux.case("Test 19: Verify OK packet message contains changed rows info", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-
-	local statements = {
-		'drop table if exists test_users',
-		'create table test_users (name varchar(10))',
-		'insert into test_users values ("name1")',
-		'update test_users set name="foo"',
-		'drop table if exists test_users',
-	}
-
-	local res, err
-	for i, stm in ipairs(statements) do
-		res, err = db:query(stm)
-		testaux.assertneq(res, nil, "Test 19: Should get connection")
-		assert(res)
-		if i == 4 then
-			testaux.assertcontains(res.message, "Rows matched: 1", "Test 19.1: UPDATE info is decoded")
-			testaux.assertcontains(res.message, "Changed: 1", "Test 19.2: Changed-row count is preserved")
-		end
-	end
-	db:close()
-end)
-
-
--- Test 20: Handle null string values
-testaux.case("Test 20: Handle null string values", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	local res, err = db:query([[
-		CREATE TEMPORARY TABLE IF NOT EXISTS null_test
-		(id INT PRIMARY KEY, data VARCHAR(10))
-	]])
-	testaux.assertneq(res, nil, "Test 20: Should create table")
-
-	-- Insert null value using prepared statement
-	local res, err = db:query("INSERT INTO null_test VALUES (1, ?)", nil)
-	testaux.assertneq(res, nil, "Test 20.1: Should insert null value")
-	assert(res)
-	testaux.asserteq(res.affected_rows, 1, "Test 20.2: Should affect 1 row")
-
-	-- Retrieve and verify null
-	local res, err = db:query("SELECT data FROM null_test WHERE id = 1")
-	testaux.assertneq(res, nil, "Test 20.3: Should retrieve null data")
-	assert(res)
-	testaux.asserteq(res[1].data, nil, "Test 20.4: Should maintain null value")
-	db:close()
-end)
-
--- Test 21: test mysql last_insert_id
-testaux.case("Test 21: test mysql last_insert_id", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	local res, err = db:query("CREATE TEMPORARY TABLE IF NOT EXISTS test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
-	testaux.assertneq(res, nil, "Test 21: Should create table")
-
-	local res, err = db:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
-	testaux.assertneq(res, nil, "Test 21: Should insert data")
-	assert(res)
-	testaux.asserteq(res.last_insert_id, 1, "Test 21: Should return last insert id")
-
-	db:close()
-end)
-
-
--- Test 22: test mysql transaction
-testaux.case("Test 22: test mysql transaction", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 3,
-	}
-
-	local res, err = db:query("DROP TABLE IF EXISTS test_users")
-	testaux.assertneq(res, nil, "Test 22.1: Should drop table")
-	testaux.asserteq(err, nil, "Test 22.1: Should not return error")
-
-	local res, err = db:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
-	testaux.assertneq(res, nil, "Test 22.2: Should create table")
-	testaux.asserteq(err, nil, "Test 22.2: Should not return error")
-
-	local conn<close> = assert(db:acquire())
-	local res, err = conn:begin()
-	testaux.assertneq(res, nil, "Test 22.3: Start a transaction")
-	testaux.asserteq(err, nil, "Test 22.3: Should not return error")
-
-	local res, err = conn:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
-	testaux.assertneq(res, nil, "Test 22.4: Should insert data")
-	testaux.asserteq(err, nil, "Test 22.4: Should not return error")
-
-	local res, err = conn:query("SELECT * FROM test_users")
-	testaux.asserteq(#res, 1, "Test 22.5: Should select data")
-	testaux.asserteq(err, nil, "Test 22.5: Should not return error")
-
-	local res, err = db:query("SELECT * FROM test_users")
-	testaux.asserteq(#res, 0, "Test 22.6: Transaction not commit, should not see data")
-	testaux.asserteq(err, nil, "Test 22.6: Should not return error")
-
-	local res, err = conn:commit()
-	testaux.asserteq(err, nil, "Test 22.7: Should not return error")
-
-	local res, err = conn:commit()
-	testaux.asserteq(res, nil, "Test 22.8: Transaction already committed")
-	testaux.assertneq(err, nil, "Test 22.8: Should return error")
-
-	local res, err = db:query("SELECT * FROM test_users")
-	testaux.asserteq(#res, 1, "Test 22.9: Transaction commit, should see data")
-	testaux.asserteq(err, nil, "Test 22.9: Should not return error")
-
-	local res, err = db:query("DROP TABLE IF EXISTS test_users")
-	testaux.assertneq(res, nil, "Test 22.10: Should drop table")
-	testaux.asserteq(err, nil, "Test 22.10: Should not return error")
-
-	local res, err = db:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(50))")
-	testaux.assertneq(res, nil, "Test 22.11: Should create table")
-	testaux.asserteq(err, nil, "Test 22.11: Should not return error")
-
-	local res, err = conn:begin()
-	testaux.assertneq(res, nil, "Test 22.12: Start another transaction on the same connection")
-	testaux.asserteq(err, nil, "Test 22.12: Should not return error")
-
-	local res, err = conn:query("INSERT INTO test_users (name) VALUES (?)", "Alice")
-	testaux.assertneq(res, nil, "Test 22.13: Should insert data")
-	testaux.asserteq(err, nil, "Test 22.13: Should not return error")
-
-	local res, err = conn:rollback()
-	testaux.asserteq(err, nil, "Test 22.14: Should not return error")
-
-	local res, err = conn:rollback()
-	testaux.asserteq(res, nil, "Test 22.15: Transaction already rolled back")
-	testaux.assertneq(err, nil, "Test 22.15: Should return error")
-
-	local res, err = db:query("SELECT * FROM test_users")
-	testaux.asserteq(#res, 0, "Test 22.16: Transaction rollback, should not see data")
-	testaux.asserteq(err, nil, "Test 22.16: Should not return error")
-
-	local res, err = db:query("DROP TABLE IF EXISTS test_users")
-	testaux.assertneq(res, nil, "Test 22.17: Should drop table")
-	testaux.asserteq(err, nil, "Test 22.17: Should not return error")
-
-	db:close()
-end)
-
--- Test 23: test mysql query with date
-testaux.case("Test 23: test mysql query with date", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	local res, err = db:query("CREATE TABLE test_users (id INT PRIMARY KEY AUTO_INCREMENT, date DATE)")
-	testaux.assertneq(res, nil, "Test 23: Should create table")
-
-	local res, err = db:query("INSERT INTO test_users (date) VALUES (?)", "2022-01-01")
-	testaux.assertneq(res, nil, "Test 23: Should insert data")
-	testaux.asserteq(err, nil, "Test 23: Should not return error")
-
-	local res, err = db:query("SELECT date FROM test_users where date = ?", "2022-01-01")
-	testaux.assertneq(res, nil, "Test 23: Should select data")
-	testaux.asserteq(err, nil, "Test 23: Should not return error")
-	assert(res)
-	testaux.asserteq(res[1].date, "2022-01-01", "Test 23: Should select data")
-
-	local res, err = db:query("DROP TABLE IF EXISTS test_users")
-	testaux.assertneq(res, nil, "Test 23: Should drop table")
-	testaux.asserteq(err, nil, "Test 23: Should not return error")
-
-	db:close()
-end)
-
--- Test 24: test caching_sha2_password authentication (MySQL 8.0+)
-testaux.case("Test 24: test caching_sha2_password authentication (MySQL 8.0+)", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-	}
-
-	local res, err = db:query("SELECT @@version AS version")
-	testaux.assertneq(res, nil, "Test 24.1: Should connect with default authentication")
-
-	-- Try to create a test user with caching_sha2_password (MySQL 8.0+)
-	local create_user_sql = [[
-		CREATE USER IF NOT EXISTS 'sha2testuser'@'%'
-		IDENTIFIED WITH caching_sha2_password BY 'sha2testpass'
-	]]
-	res, err = db:query(create_user_sql)
-	if res then
-		db:query("GRANT ALL ON test.* TO 'sha2testuser'@'%'")
-		db:query("FLUSH PRIVILEGES")
-		db:close()
-
-		-- Test connecting with the sha2 user
-		local db2 = mysql.open {
-			addr = "127.0.0.1:3306",
-			user = "sha2testuser",
-			password = "sha2testpass",
-			database = "test",
-		}
-
-		local res2, err2 = db2:ping()
-		testaux.assertneq(res2, nil, "Test 24.2: Should authenticate with caching_sha2_password")
-
-		-- Test query with sha2 user
-		local query_res, query_err = db2:query("SELECT CURRENT_USER() AS user, 1+1 AS result")
-		testaux.assertneq(query_res, nil, "Test 24.3: Should execute query with sha2 user")
-		---@cast query_res -nil
-		testaux.asserteq(query_res[1].result, 2, "Test 24.4: Should return correct result")
-
-		db2:close()
-
-		-- Test second connection (should use cached password - fast auth path)
-		local db3 = mysql.open {
-			addr = "127.0.0.1:3306",
-			user = "sha2testuser",
-			password = "sha2testpass",
-			database = "test",
-		}
-
-		local res3, err3 = db3:ping()
-		testaux.assertneq(res3, nil, "Test 24.5: Should use fast auth with cached password")
-		db3:close()
-
-		-- Cleanup
-		local db4 = mysql.open {
-			addr = "127.0.0.1:3306",
-			user = "root",
-			password = "root",
-		}
-		db4:query("DROP USER IF EXISTS 'sha2testuser'@'%'")
-		db4:close()
-	else
-		-- MySQL 5.7 or earlier - skip caching_sha2_password tests
-		db:close()
-	end
-end)
-
--- Test 25: test utf8mb4 charset support
-testaux.case("Test 25: test utf8mb4 charset support", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		charset = "utf8mb4",
-	}
-
-	-- Use a regular table instead of temporary
-	db:query("DROP TABLE IF EXISTS emoji_test")
-	local res, err = db:query("CREATE TABLE IF NOT EXISTS emoji_test (id INT PRIMARY KEY, content VARCHAR(100)) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
-	testaux.assertneq(res, nil, "Test 25.1: Should create table with utf8mb4 charset")
-
-	-- Test multi-byte characters (avoiding emoji to reduce complexity)
-	local text = "Hello World 世界"
-	res, err = db:query("INSERT INTO emoji_test VALUES (?, ?)", 1, text)
-	testaux.assertneq(res, nil, "Test 25.2: Should insert multi-byte data" .. (err and (": " .. err.message) or ""))
-
-	res, err = db:query("SELECT content FROM emoji_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 25.3: Should retrieve multi-byte data")
-	if res then
-		testaux.asserteq(res[1].content, text, "Test 25.4: Should maintain multi-byte characters")
-	end
-
-	db:query("DROP TABLE IF EXISTS emoji_test")
-	db:close()
-end)
-
--- Test 26: test prepared statement cache validation
-testaux.case("Test 26: test prepared statement cache validation", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	local res, err = db:query("CREATE TEMPORARY TABLE IF NOT EXISTS cache_test (id INT PRIMARY KEY, value INT)")
-	testaux.assertneq(res, nil, "Test 26.1: Should create table")
-
-	-- Execute same query multiple times to test statement cache
-	for i = 1, 5 do
-		res, err = db:query("INSERT INTO cache_test VALUES (?, ?)", i, i * 10)
-		testaux.assertneq(res, nil, "Test 26.2." .. i .. ": Should insert data with cached statement")
-	end
-
-	-- Verify all inserts
-	res, err = db:query("SELECT COUNT(*) as cnt FROM cache_test")
-	testaux.assertneq(res, nil, "Test 26.3: Should count rows")
-	assert(res)
-	testaux.asserteq(res[1].cnt, 5, "Test 26.4: Should have 5 rows")
-
-	db:close()
-end)
-
--- Test 27: test multi-statement query support
-testaux.case("Test 27: test multi-statement query support", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-	}
-
-	-- Test executing multiple simple statements
-	-- Note: Current driver uses prepared statements, which don't support multiple statements
-	-- This test verifies single statement behavior
-	local res, err = db:query("SELECT 1 as first_result")
-	testaux.assertneq(res, nil, "Test 27.1: Should execute single statement")
-	if res then
-		testaux.asserteq(res[1].first_result, 1, "Test 27.2: Should get correct result")
-	end
-
-	db:close()
-end)
-
--- Test 28: test connection pool with max_open_conns = 0 (unlimited)
-testaux.case("Test 28: test connection pool with max_open_conns = 0 (unlimited)", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_open_conns = 0,  -- unlimited
-		max_idle_conns = 0,  -- no cache
-	}
-
-	-- Create many concurrent connections
-	local wg = wg.new()
-	local success_count = 0
-	for i = 1, 10 do
-		wg:fork(function()
-			local res, err = db:query("SELECT SLEEP(0.1)")
-			if res then
-				success_count = success_count + 1
-			end
-		end)
-	end
-	wg:wait()
-
-	testaux.asserteq(success_count, 10, "Test 28: Should handle unlimited connections")
-	db:close()
-end)
-
--- Test 29: test connection object methods directly
-testaux.case("Test 29: test connection object methods directly", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	local conn<close>, err = db:acquire()
-	testaux.asserteq(err, nil, "Test 29.1: Should get connection")
-	assert(conn)
-
-	-- Test conn:ping()
-	local res, err = conn:ping()
-	testaux.assertneq(res, nil, "Test 29.2: Should ping via connection object")
-	---@cast res -nil
-	testaux.asserteq(res.server_status & 1, 0, "Test 29.2a: Acquire without a transaction")
-	assert(conn:begin())
-	-- Test conn:query()
-	res, err = conn:query("SELECT 1 as val")
-	testaux.assertneq(res, nil, "Test 29.3: Should query via connection object")
-	assert(res)
-	testaux.asserteq(res[1].val, 1, "Test 29.4: Should get correct result")
-
-	-- Test conn:commit()
-	res, err = conn:commit()
-	testaux.asserteq(err, nil, "Test 29.5: Should commit transaction")
-	res = assert(conn:query("SELECT CONNECTION_ID() AS id"))
-	testaux.asserteq(res[1].id, conn.connection_id, "Test 29.6: Commit keeps the same session")
-
-	db:close()
-end)
-
--- Test 30: test PING command detailed response
-testaux.case("Test 30: test PING command detailed response", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-	}
-
-	local res, err = db:ping()
-	testaux.assertneq(res, nil, "Test 30.1: Should ping successfully")
-	testaux.asserteq(err, nil, "Test 30.2: Should not have error")
-
-	-- Verify OK packet structure
-	assert(res)
-	testaux.asserteq(res.type, "OK", "Test 30.3: Should be OK packet")
-	testaux.assertneq(res.server_status, nil, "Test 30.4: Should have server_status")
-
-	db:close()
-end)
-
--- Test 31: test special data types (JSON, DECIMAL, BIT)
-testaux.case("Test 31: test special data types (JSON, DECIMAL, BIT)", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,  -- Force single connection to ensure TEMPORARY TABLE works
-	}
-
-	-- Check MySQL version for JSON support
-	local res, err = db:query("SELECT @@version AS version")
-	local has_json = res and res[1].version:match("^[89]%.") ~= nil
-
-	if has_json then
-		-- Test JSON type
-		local create_res, create_err = db:query("CREATE TEMPORARY TABLE IF NOT EXISTS json_test (id INT PRIMARY KEY, data JSON)")
-		if create_res then
-			local json_data = '{"name":"Alice","age":30,"tags":["user","active"]}'
-			res, err = db:query("INSERT INTO json_test VALUES (?, ?)", 1, json_data)
-			testaux.assertneq(res, nil, "Test 31.1: Should insert JSON data" .. (err and (": " .. err.message) or ""))
-
-			if res then
-				res, err = db:query("SELECT data FROM json_test WHERE id = ?", 1)
-				testaux.assertneq(res, nil, "Test 31.2: Should retrieve JSON data")
-				if res then
-					-- JSON may be reformatted by MySQL, just verify it's not empty
-					testaux.assertneq(res[1].data, nil, "Test 31.3: Should have JSON data")
-				end
-			end
-		end
-	end
-
-	-- Test DECIMAL type
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS decimal_test (id INT PRIMARY KEY, price DECIMAL(10,2))")
-	res, err = db:query("INSERT INTO decimal_test VALUES (?, ?)", 1, "12345.67")
-	testaux.assertneq(res, nil, "Test 31.4: Should insert DECIMAL data")
-
-	res, err = db:query("SELECT price FROM decimal_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 31.5: Should retrieve DECIMAL data")
-	assert(res)
-	testaux.asserteq(res[1].price, "12345.67", "Test 31.6: Should maintain DECIMAL precision")
-
-	-- Test BIT type
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS bit_test (id INT PRIMARY KEY, flags BIT(8))")
-	res, err = db:query("INSERT INTO bit_test VALUES (?, b'10101010')", 1)
-	testaux.assertneq(res, nil, "Test 31.7: Should insert BIT data")
-
-	res, err = db:query("SELECT flags FROM bit_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 31.8: Should retrieve BIT data")
-	assert(res)
-	testaux.assertneq(res[1].flags, nil, "Test 31.9: Should have BIT data")
-
-	db:close()
-end)
-
--- Test 32: test warning count validation
-testaux.case("Test 32: test warning count validation", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	-- Create a scenario that generates warnings (e.g., implicit type conversion)
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS warning_test (id INT PRIMARY KEY, value INT)")
-
-	-- Insert string into INT column (may generate warning in strict mode)
-	local res, err = db:query("INSERT INTO warning_test VALUES (?, ?)", 1, 100)
-	testaux.assertneq(res, nil, "Test 32.1: Should insert data")
-	assert(res)
-	-- Check if warning_count field exists
-	if res.warning_count then
-		testaux.asserteq(type(res.warning_count), "number", "Test 32.2: Should have warning_count as number")
-	end
-
-	db:close()
-end)
-
--- Test 33: test BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB)
-testaux.case("Test 33: test BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB)", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	-- Test TINYBLOB (max 255 bytes)
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS blob_test (id INT PRIMARY KEY, data BLOB)")
-
-	local tiny_blob = string.rep("\xAB", 255)
-	local res, err = db:query("INSERT INTO blob_test VALUES (?, ?)", 1, tiny_blob)
-	testaux.assertneq(res, nil, "Test 33.1: Should insert TINYBLOB data")
-
-	res, err = db:query("SELECT data FROM blob_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 33.2: Should retrieve TINYBLOB data")
-	assert(res)
-	testaux.asserteq(#res[1].data, 255, "Test 33.3: Should maintain TINYBLOB size")
-
-	-- Test larger BLOB (16KB) - use a reasonable size that definitely works
-	local blob_data = string.rep("\xCD", 16384)
-	res, err = db:query("INSERT INTO blob_test VALUES (?, ?)", 2, blob_data)
-	testaux.assertneq(res, nil, "Test 33.4: Should insert BLOB data")
-
-	res, err = db:query("SELECT data FROM blob_test WHERE id = ?", 2)
-	testaux.assertneq(res, nil, "Test 33.5: Should retrieve BLOB data")
-	assert(res)
-	testaux.asserteq(#res[1].data, 16384, "Test 33.6: Should maintain BLOB size")
-
-	db:close()
-end)
-
--- Test 34: test ENUM and SET types
-testaux.case("Test 34: test ENUM and SET types", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	-- Test ENUM type
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS enum_test (id INT PRIMARY KEY, status ENUM('active', 'inactive', 'pending'))")
-
-	local res, err = db:query("INSERT INTO enum_test VALUES (?, ?)", 1, "active")
-	testaux.assertneq(res, nil, "Test 34.1: Should insert ENUM data")
-
-	res, err = db:query("SELECT status FROM enum_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 34.2: Should retrieve ENUM data")
-	assert(res)
-	testaux.asserteq(res[1].status, "active", "Test 34.3: Should maintain ENUM value")
-
-	-- Test SET type
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS set_test (id INT PRIMARY KEY, permissions SET('read', 'write', 'execute'))")
-
-	res, err = db:query("INSERT INTO set_test VALUES (?, ?)", 1, "read,write")
-	testaux.assertneq(res, nil, "Test 34.4: Should insert SET data")
-
-	res, err = db:query("SELECT permissions FROM set_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 34.5: Should retrieve SET data")
-	assert(res)
-	testaux.assertneq(res[1].permissions, nil, "Test 34.6: Should have SET data")
-
-	db:close()
-end)
-
--- Test 35: test TIMESTAMP with microsecond precision
-testaux.case("Test 35: test TIMESTAMP with microsecond precision", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS timestamp_test (id INT PRIMARY KEY, created_at TIMESTAMP(6))")
-
-	local res, err = db:query("INSERT INTO timestamp_test VALUES (?, NOW(6))", 1)
-	testaux.assertneq(res, nil, "Test 35.1: Should insert TIMESTAMP with microseconds")
-
-	res, err = db:query("SELECT created_at FROM timestamp_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 35.2: Should retrieve TIMESTAMP data")
-	assert(res)
-	-- Verify microsecond precision (should contain decimal point)
-	testaux.assertneq(res[1].created_at:find("%."), nil, "Test 35.3: Should have microsecond precision")
-
-	db:close()
-end)
-
--- Test 36: test connection pool cleanup on error
-testaux.case("Test 36: test connection pool cleanup on error", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 2,
-		max_open_conns = 2,
-	}
-
-	-- Execute a query that will fail
-	local res, err = db:query("SELECT * FROM nonexistent_table_xyz")
-	testaux.asserteq(res, nil, "Test 36.1: Should fail on invalid table")
-	testaux.assertneq(err, nil, "Test 36.2: Should return error")
-
-	-- Verify pool is still functional after error
-	res, err = db:query("SELECT 1 as val")
-	testaux.assertneq(res, nil, "Test 36.3: Should work after previous error")
-
-	db:close()
-end)
-
--- Test 37: test very long SQL query
-testaux.case("Test 37: test very long SQL query", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-	}
-
-	-- Build a long query with many UNION ALL
-	local long_query = "SELECT 1 as num"
-	for i = 2, 100 do
-		long_query = long_query .. " UNION ALL SELECT " .. i
-	end
-
-	local res, err = db:query(long_query)
-	testaux.assertneq(res, nil, "Test 37.1: Should handle long SQL query")
-	assert(res)
-	testaux.asserteq(#res, 100, "Test 37.2: Should return 100 rows")
-
-	db:close()
-end)
-
--- Test 38: test TIME type with negative values
-testaux.case("Test 38: test TIME type with negative values", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS time_test (id INT PRIMARY KEY, duration TIME)")
-
-	-- Test negative time value
-	local res, err = db:query("INSERT INTO time_test VALUES (?, ?)", 1, "-12:30:45")
-	testaux.assertneq(res, nil, "Test 38.1: Should insert negative TIME value")
-
-	res, err = db:query("SELECT duration FROM time_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 38.2: Should retrieve negative TIME")
-	assert(res)
-	testaux.asserteq(res[1].duration, "-12:30:45", "Test 38.3: Preserve the complete negative TIME value")
-
-	db:close()
-end)
-
--- Test 39: test prepared statement with all NULL parameters
-testaux.case("Test 39: test prepared statement with all NULL parameters", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 1,
-	}
-
-	db:query("CREATE TEMPORARY TABLE IF NOT EXISTS null_params_test (id INT PRIMARY KEY, val1 INT, val2 VARCHAR(50), val3 DATE)")
-
-	local res, err = db:query("INSERT INTO null_params_test VALUES (?, ?, ?, ?)", 1, nil, nil, nil)
-	testaux.assertneq(res, nil, "Test 39.1: Should insert all NULL parameters")
-
-	res, err = db:query("SELECT * FROM null_params_test WHERE id = ?", 1)
-	testaux.assertneq(res, nil, "Test 39.2: Should retrieve NULL data")
-	assert(res)
-	testaux.asserteq(res[1].val1, nil, "Test 39.3: val1 should be NULL")
-	testaux.asserteq(res[1].val2, nil, "Test 39.4: val2 should be NULL")
-	testaux.asserteq(res[1].val3, nil, "Test 39.5: val3 should be NULL")
-
-	db:close()
-end)
-
--- Test 40 uses the protocol peer below.
-
--- Test 41: test transaction auto-rollback on connection close without explicit commit/rollback
-testaux.case("Test 41: test transaction auto-rollback on connection close without explicit commit/rollback", function()
-	local db = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 1,
-		max_open_conns = 3,
-	}
-
-	-- Prepare test table
-	db:query("DROP TABLE IF EXISTS test_autorollback")
-	local res, err = db:query("CREATE TABLE test_autorollback (id INT PRIMARY KEY, value INT)")
-	testaux.assertneq(res, nil, "Test 41.1: Should create table")
-
-	-- Start a transaction and insert data, but don't commit/rollback
-	do
-		local conn = assert(db:acquire())
-		local ok, err = conn:begin()
-		testaux.asserteq(err, nil, "Test 41.2: Should begin transaction")
-		assert(ok)
-
-		res, err = conn:query("INSERT INTO test_autorollback VALUES (?, ?)", 1, 100)
-		testaux.assertneq(res, nil, "Test 41.3: Should insert data in transaction")
-
-		-- Verify data is visible within transaction
-		res, err = conn:query("SELECT * FROM test_autorollback")
-		testaux.asserteq(#res, 1, "Test 41.4: Should see data within transaction")
-
-		-- Close transaction connection WITHOUT commit/rollback
-		-- This should trigger automatic rollback via session_release()
-		conn:close()
-	end
-
-	-- Now verify that the data was rolled back
-	res, err = db:query("SELECT * FROM test_autorollback")
-	testaux.assertneq(res, nil, "Test 41.5: Should query after transaction close")
-	testaux.asserteq(#res, 0, "Test 41.6: Transaction should have been auto-rolled back, no data should exist")
-
-	-- Cleanup
-	db:query("DROP TABLE IF EXISTS test_autorollback")
-	db:close()
+testaux.case("Test 18: Send a 65536-byte parameter with a three-byte length", function()
+	local data = string.rep("F", 65536)
+	local packet = mysqlc.compose_stmt_execute(1, 1, 0, data)
+	testaux.asserteq(packet:sub(-#data - 4, -#data - 1), "\xfd\0\0\1", "Test 18.1: Length prefix")
+	testaux.asserteq(packet:sub(-#data) == data, true, "Test 18.2: Keep the full parameter")
 end)
 
 -- Test 42.1: Parameter metadata survives payload buffer growth
@@ -1548,7 +531,7 @@ hQIDAQAB
 ]]
 	local function opendb(opts, driver)
 		opts = opts or {}
-		opts.addr = opts.addr or "127.0.0.1:3306"
+		opts.addr = opts.addr or "127.0.0.1:0" -- Cases without a peer must never connect.
 		opts.user = opts.user or "root"
 		opts.password = opts.password or "root"
 		opts.max_open_conns = opts.max_open_conns or 1
@@ -1619,7 +602,7 @@ hQIDAQAB
 		return "\3def\0\0\0" .. string.char(#name) .. name .. "\0\12" ..
 			string.pack("<I2I4BI2Bxx", 45, 0xffffff, typ or 3, 0, 0)
 	end
-	local function preparepeer(sock, fields, params, id)
+	local function prepare_only(sock, fields, params, id)
 		local cmd, seq = readmessage(sock)
 		assert(seq == 0 and cmd:byte() == 0x16, "COM_STMT_PREPARE")
 		seq = sendmessage(sock, string.pack("<BI4I2I2BI2", 0, id or 1,
@@ -1636,7 +619,11 @@ hQIDAQAB
 		if #fields > 0 then
 			sendmessage(sock, EOF_PACKET, seq)
 		end
-		cmd, seq = readmessage(sock)
+		return cmd
+	end
+	local function preparepeer(sock, fields, params, id)
+		prepare_only(sock, fields, params, id)
+		local cmd, seq = readmessage(sock)
 		assert(seq == 0 and cmd:byte() == 0x17, "COM_STMT_EXECUTE")
 		return cmd
 	end
@@ -1682,6 +669,55 @@ hQIDAQAB
 		assert(ok, err)
 	end
 
+	testaux.case("Test 9: Reuse the session after a missing table error", function()
+		withpeer(33109, nil, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\x16SELECT * FROM missing")
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1146) .. "#42S02Table not found", 1)
+			local cols = {column("result")}
+			preparepeer(sock, cols)
+			local seq = resulthead(sock, cols, 1)
+			seq = sendmessage(sock, "\0\0" .. string.pack("<i4", 2), seq)
+			sendmessage(sock, EOF_PACKET, seq)
+		end, function(db)
+			local rows, err = db:query("SELECT * FROM missing")
+			testaux.asserteq(rows, nil, "Test 9.1: Reject the query")
+			testaux.asserteq(err.sqlstate, "42S02", "Test 9.2: Preserve SQLSTATE")
+			rows = assert(db:query("SELECT 1+1 AS result"))
+			testaux.asserteq(rows, {{result = 2}}, "Test 9.3: Read the next result")
+		end)
+	end)
+
+	testaux.case("Test 10: Login rejected after the client handshake", function()
+		withpeer(33110, nil, function(sock)
+			greeting(sock)
+			sendmessage(sock, "\xff" .. string.pack("<I2", 1045) .. "#28000Access denied", 2)
+		end, function(db)
+			local ok, err = db:ping()
+			testaux.asserteq(ok, nil, "Test 10.1: Login fails")
+			testaux.asserteq(err.errno, 1045, "Test 10.2: Preserve the server error")
+			testaux.asserteq(err.sqlstate, "28000", "Test 10.3: Preserve SQLSTATE")
+			testaux.asserteq(db.open_count, 0, "Test 10.4: Release the connection slot")
+		end)
+	end)
+
+	testaux.case("Test 11: Connection timeout", function()
+		local errno = require "silly.errno"
+		local db = opendb {connect_timeout = 123}
+		local connect = tcp.connect
+		tcp.connect = function(_, opts)
+			assert(opts.timeout == 123, "pass the timeout to TCP")
+			return nil, errno.TIMEDOUT
+		end
+		local called, result, err = pcall(db.ping, db)
+		tcp.connect = connect
+		assert(called, result)
+		testaux.asserteq(result, nil, "Test 11.1: Connection failed")
+		testaux.assertcontains(err.message, errno.TIMEDOUT, "Test 11.2: Report the timeout")
+		testaux.asserteq(db.open_count, 0, "Test 11.3: Return the connection slot")
+		db:close()
+	end)
+
 	testaux.case("Test 15: A queued request resumes when capacity is returned", function()
 		withpeer(33115, {max_idle_conns = 0}, function(sock)
 			login(sock)
@@ -1702,6 +738,49 @@ hQIDAQAB
 			conn:close()
 			assert(awaitresult(done, "queued request"))
 			testaux.asserteq(db.open_count, 0, "Test 15.2: Final release frees the slot")
+		end)
+	end)
+
+	testaux.case("Test 25: Send the requested charset in the handshake", function()
+		withpeer(33125, {charset = "utf8mb4"}, function(sock)
+			local packet = greeting(sock)
+			assert(packet:byte(9) == 45, "utf8mb4 collation")
+			sendmessage(sock, OK_PACKET, 2)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			assert(db:ping())
+		end)
+	end)
+
+	testaux.case("Test 28: A zero connection limit allows a second session", function()
+		withpeer(33128, {max_open_conns = 0, max_idle_conns = 0}, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			local conn = assert(db:acquire())
+			local done = forkresult(function()
+				return db:ping()
+			end)
+			assert(awaitresult(done, "ping while a connection is on loan"))
+			testaux.asserteq(db.open_count, 1, "Test 28.1: Only the borrowed session remains")
+			assert(conn:ping())
+			conn:close()
+			testaux.asserteq(db.open_count, 0, "Test 28.2: Keep no idle sessions")
+		end)
+	end)
+
+	testaux.case("Test 30: PING returns the server status and warning count", function()
+		withpeer(33130, nil, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, "\0\0\0\2\0\1\0", 1)
+		end, function(db)
+			local res = assert(db:ping())
+			testaux.asserteq(res.type, "OK", "Test 30.1: Decode the PING reply")
+			testaux.asserteq(res.server_status, 2, "Test 30.2: Server status")
+			testaux.asserteq(res.warning_count, 1, "Test 30.3: Warning count")
 		end)
 	end)
 
@@ -1730,27 +809,59 @@ hQIDAQAB
 		end)
 	end)
 
+	testaux.case("Test 41: Returning a connection rolls back an open transaction", function()
+		withpeer(33141, nil, function(sock)
+			login(sock)
+			for _, cmd in ipairs({"\3BEGIN", "\3ROLLBACK", "\x0e"}) do
+				assert(readmessage(sock) == cmd, "rollback before reuse")
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(db)
+			local conn = assert(db:acquire())
+			assert(conn:begin())
+			conn:close()
+			assert(db:ping())
+		end)
+	end)
+
+	-- The real server versions of Tests 45.1, 45.2, 46, 47, 49 and 62
+	-- are Tests 32-37 in test/integration/testmysql.lua.
+	local function check_expiry(port, opts, expire)
+		local closed = channel.new()
+		local attempts = 0
+		withpeer(port, opts, function(sock)
+			attempts = attempts + 1
+			local first = attempts == 1
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+			if first then
+				assert(readmessage(sock) == "\x01", "expired connection should receive COM_QUIT")
+				closed:push(true)
+			end
+		end, function(db)
+			assert(db:ping())
+			expire(db, closed)
+			testaux.asserteq(attempts, 2, "Replace the expired connection")
+			testaux.asserteq(db.open_count, 1, "Count only the new connection")
+		end)
+	end
+
 	testaux.case("Test 45.1: Idle expiration releases pool capacity", function()
-		local db = opendb {max_idle_time = 1000}
-		assert(db:ping())
-		testaux.elapse(2200)
-		testaux.asserteq(db.open_count, 0, "Test 45.1: Expired connection is not counted")
-		assert(awaitresult(forkresult(function()
-			return db:ping()
-		end), "replacement after idle expiration"))
-		db:close()
+		check_expiry(33142, {max_idle_time = 1000}, function(db, closed)
+			testaux.await(closed, "idle connection expired")
+			testaux.asserteq(db.open_count, 0, "Test 45.1: Expired connection is not counted")
+			assert(db:ping())
+		end)
 	end)
 
 	testaux.case("Test 45.2: Lifetime expiration uses creation time", function()
-		local db = opendb {max_open_conns = 0, max_lifetime = 60000}
-		assert(db:ping())
-		local old = db.idle_sessions[1]
-		local sock = old.sock
-		old.created_at = old.created_at - 60000
-		assert(db:ping())
-		testaux.assertneq(db.idle_sessions[1].sock, sock, "Test 45.2: Lifetime is independent of return time")
-		testaux.asserteq(db.open_count, 1, "Test 45.3: Replacing expired connection preserves count")
-		db:close()
+		check_expiry(33143, {max_lifetime = 60000}, function(db, closed)
+			local old = db.idle_sessions[1]
+			old.created_at = old.created_at - 60000
+			assert(db:ping())
+			testaux.await(closed, "connection reached its lifetime")
+		end)
 	end)
 
 	testaux.case("Test 45.3: Idle time and lifetime use millisecond boundaries", function()
@@ -1790,18 +901,31 @@ hQIDAQAB
 	end)
 
 	testaux.case("Test 46: Broken connection releases a waiting request", function()
-		local db = opendb()
-		local conn = assert(db:acquire())
-		local done = forkresult(function()
-			return db:ping()
+		local errno = require "silly.errno"
+		local attempts = 0
+		withpeer(33144, nil, function(sock)
+			attempts = attempts + 1
+			local first = attempts == 1
+			login(sock)
+			if first then
+				local data, err = sock:read(1, 3000)
+				assert(not data and err == errno.EOF, "broken connection closed")
+				return
+			end
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			local conn = assert(db:acquire())
+			local done = forkresult(function()
+				return db:ping()
+			end)
+			conn.session.sock:close()
+			local ok = conn:ping()
+			assert(not ok)
+			conn:close()
+			local ok, err = awaitresult(done, "waiter after broken connection")
+			assert(ok, err and err.message)
 		end)
-		conn.session.sock:close()
-		local ok = conn:ping()
-		assert(not ok)
-		conn:close()
-		local ok, err = awaitresult(done, "waiter after broken connection")
-		assert(ok, err and err.message)
-		db:close()
 	end)
 
 	testaux.case("Test 46.1: Failed login releases capacity to the next waiter", function()
@@ -1837,23 +961,28 @@ hQIDAQAB
 	end)
 
 	testaux.case("Test 47: Pool close rejects waiting and subsequent requests", function()
-		local db = opendb()
-		local conn = assert(db:acquire())
-		local done = forkresult(function()
-			return db:query("SELECT 1")
+		withpeer(33147, nil, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(db)
+			local conn = assert(db:acquire())
+			local done = forkresult(function()
+				return db:query("SELECT 1")
+			end)
+			db:close()
+			local result, err = awaitresult(done, "waiter after pool close")
+			testaux.asserteq(result, nil, "Test 47.1: Waiting query cannot execute after close")
+			testaux.asserteq(err.message, "pool is closed", "Test 47.2: Waiting query reports pool closure")
+			for _, method in ipairs({"ping", "acquire", "query"}) do
+				local result, err = db[method](db, "SELECT 1")
+				testaux.asserteq(result, nil, "Test 47.3: Closed pool rejects " .. method)
+				testaux.asserteq(err.message, "pool is closed", "Test 47.4: Closed pool error")
+			end
+			assert(conn:ping())
+			conn:close()
+			testaux.asserteq(db.open_count, 0, "Test 47.5: Close the borrowed session on return")
 		end)
-		db:close()
-		local result, err = awaitresult(done, "waiter after pool close")
-		testaux.asserteq(result, nil, "Test 47.1: Waiting query cannot execute after close")
-		testaux.asserteq(err.message, "pool is closed", "Test 47.2: Waiting query reports pool closure")
-		for _, method in ipairs({"ping", "acquire", "query"}) do
-			local result, err = db[method](db, "SELECT 1")
-			testaux.asserteq(result, nil, "Test 47.3: Closed pool rejects " .. method)
-			testaux.asserteq(err.message, "pool is closed", "Test 47.4: Closed pool error")
-		end
-		assert(conn:ping())
-		conn:close()
-		testaux.asserteq(db.open_count, 0, "Test 47.5: Close the borrowed session on return")
 	end)
 
 	testaux.case("Test 48: Pool close wins an in-flight handshake", function()
@@ -1895,29 +1024,37 @@ hQIDAQAB
 	end)
 
 	testaux.case("Test 49: Repeated close cannot affect a later transaction", function()
-		local db = opendb {max_idle_conns = 2}
-		local old = assert(db:acquire())
-		assert(old:begin())
-		assert(old:commit())
-		old:close()
-		old:close()
-		local current = assert(db:acquire())
-		assert(current:begin())
-		testaux.assertneq(old, current, "Test 49.1: Each checkout has its own connection handle")
-		testaux.asserteq(old.connection_id, current.connection_id, "Test 49.1b: Reuse the same session")
-		old:close()
-		local status = assert(current:ping()).server_status
-		testaux.asserteq(status & 1, 1, "Test 49.2: Old handle cannot clear SERVER_STATUS_IN_TRANS")
-		local result, err = old:query("SELECT 1")
-		testaux.asserteq(result, nil, "Test 49.3: Closed handle cannot issue a query")
-		testaux.assertneq(err, nil, "Test 49.4: Closed handle reports an error")
-		result, err = old:begin()
-		testaux.asserteq(result, nil, "Test 49.4a: Closed handle cannot start a transaction")
-		testaux.asserteq(err.message, "connection is closed", "Test 49.4b: Report a closed handle")
-		assert(current:rollback())
-		current:close()
-		db:close()
-		testaux.asserteq(db.open_count, 0, "Test 49.5: Connection is destroyed once")
+		withpeer(33149, {max_idle_conns = 2}, function(sock)
+			login(sock)
+			for _, cmd in ipairs({"\3BEGIN", "\3COMMIT", "\3BEGIN", "\x0e", "\3ROLLBACK"}) do
+				assert(readmessage(sock) == cmd, "stale handle must not send a command")
+				local packet = cmd == "\x0e" and "\0\0\0\3\0\0\0" or OK_PACKET
+				sendmessage(sock, packet, 1)
+			end
+		end, function(db)
+			local old = assert(db:acquire())
+			assert(old:begin())
+			assert(old:commit())
+			old:close()
+			old:close()
+			local current = assert(db:acquire())
+			assert(current:begin())
+			testaux.assertneq(old, current, "Test 49.1: Each checkout has its own connection handle")
+			testaux.asserteq(old.connection_id, current.connection_id, "Test 49.1b: Reuse the same session")
+			old:close()
+			local status = assert(current:ping()).server_status
+			testaux.asserteq(status & 1, 1, "Test 49.2: Old handle cannot clear SERVER_STATUS_IN_TRANS")
+			local result, err = old:query("SELECT 1")
+			testaux.asserteq(result, nil, "Test 49.3: Closed handle cannot issue a query")
+			testaux.assertneq(err, nil, "Test 49.4: Closed handle reports an error")
+			result, err = old:begin()
+			testaux.asserteq(result, nil, "Test 49.4a: Closed handle cannot start a transaction")
+			testaux.asserteq(err.message, "connection is closed", "Test 49.4b: Report a closed handle")
+			assert(current:rollback())
+			current:close()
+			db:close()
+			testaux.asserteq(db.open_count, 0, "Test 49.5: Connection is destroyed once")
+		end)
 	end)
 
 	testaux.case("Test 50: Native authentication without lenenc capability", function()
@@ -2527,17 +1664,31 @@ hQIDAQAB
 	end)
 
 	testaux.case("Test 62: Invalid parameters retire their acquired session", function()
-		local db = opendb()
-		assert_error(function()
-			db:query("SELECT ?", {})
-		end, "invalid parameter type", "Test 62.1: Reject unsupported parameter type")
-		testaux.asserteq(db.open_count, 0, "Test 62.2: Error does not leak a pool slot")
-		assert_error(function()
-			db:query("SELECT ?", 1, 2)
-		end, "require param_count", "Test 62.3: Reject incorrect parameter count")
-		testaux.asserteq(db.open_count, 0, "Test 62.4: Argument mismatch does not leak a pool slot")
-		assert(db:ping())
-		db:close()
+		local errno = require "silly.errno"
+		local attempts = 0
+		withpeer(33162, nil, function(sock)
+			attempts = attempts + 1
+			local n = attempts
+			login(sock)
+			if n == 3 then
+				assert(readmessage(sock) == "\x0e")
+				sendmessage(sock, OK_PACKET, 1)
+				return
+			end
+			assert(prepare_only(sock, {}, 1) == "\x16SELECT ?")
+			local data, err = sock:read(1, 3000)
+			assert(not data and err == errno.EOF, "invalid arguments must not send EXECUTE")
+		end, function(db)
+			assert_error(function()
+				db:query("SELECT ?", {})
+			end, "invalid parameter type", "Test 62.1: Reject unsupported parameter type")
+			testaux.asserteq(db.open_count, 0, "Test 62.2: Error does not leak a pool slot")
+			assert_error(function()
+				db:query("SELECT ?", 1, 2)
+			end, "require param_count", "Test 62.3: Reject incorrect parameter count")
+			testaux.asserteq(db.open_count, 0, "Test 62.4: Argument mismatch does not leak a pool slot")
+			assert(db:ping())
+		end)
 	end)
 
 	testaux.case("Test 63: EOF during result metadata retires the session", function()
@@ -2915,6 +2066,7 @@ hQIDAQAB
 		end)
 	end)
 
+	-- Tests 80-87 run as Tests 38-45 in test/integration/testmysql.lua.
 	testaux.case("Test 88: One connection can run queries before and after a transaction", function()
 		withpeer(33211, nil, function(sock)
 			login(sock)
@@ -2984,10 +2136,7 @@ hQIDAQAB
 	testaux.case("Test 90: Uncached statements close on argument errors", function()
 		withpeer(33213, {max_stmts = 0}, function(sock)
 			login(sock)
-			assert(readmessage(sock) == "\x16SELECT ?")
-			sendmessage(sock, string.pack("<BI4I2I2BI2", 0, 42, 0, 1, 0, 0), 1)
-			sendmessage(sock, column("?", 253), 2)
-			sendmessage(sock, EOF_PACKET, 3)
+			assert(prepare_only(sock, {}, 1, 42) == "\x16SELECT ?")
 			assert(readmessage(sock) == string.pack("<BI4", 0x19, 42), "release after encoding error")
 			assert(readmessage(sock) == "\x0e")
 			sendmessage(sock, OK_PACKET, 1)

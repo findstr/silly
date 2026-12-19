@@ -58,6 +58,8 @@ sh test/test.sh --set=conformance/testhttp2
   `CONTRIBUTING.md`: `new` creates objects, `create` creates plain data.
 - Match surrounding indentation and block layout. No one-line Lua `if` statements
   or semicolons joining statements. Keep related macros and declarations uniform.
+- Prefer early returns when they reduce nesting and clarify control flow.
+  Do not extract a function solely to enable an early return.
 - Aim for roughly 100 columns. Prefer readable expressions to artificial wrapping;
   a small overrun is acceptable when clearer. Format only changed C code using
   the repository style; `make fmt` touches many files.
@@ -148,6 +150,21 @@ has worker VMs. Single-threaded Lua does not eliminate lifecycle races.
 - Keep engine platform code in `src/unix`/`src/win`. Native extensions should not
   depend on engine-only `src/platform.h` for portability.
 - Removing existing keys while traversing `pairs` is supported; defer new keys.
+
+## English writing style
+
+- Use plain English in code comments, docs, release notes, pull requests,
+  and Git commit subjects and bodies. Aim for wording that developers
+  who have passed China's College English Test Band 4 (CET-4) can follow.
+- Use the Oxford 3000 as a rough guide for everyday words. When the meaning
+  is the same, prefer `use` to `utilize`, `start` to `commence`, and `if` to
+  `in the event that`. Avoid rare words, idioms, and slang.
+- Keep API names and standard technical terms exact. Use the same term for
+  the same concept. Explain unfamiliar terms briefly on first use.
+- Write short, natural sentences. Prefer active voice. In comments and
+  commit bodies, make the cause and effect clear. Explain what can go
+  wrong and why the code takes this step. Use `we` in comments when it
+  reads naturally. Keep commit subjects in the imperative.
 
 ## Documentation and changelog
 

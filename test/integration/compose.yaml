@@ -1,0 +1,46 @@
+services:
+  mysql:
+    image: mysql:8.0
+    command: ["--max-allowed-packet=64M"]
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    ports: ["127.0.0.1::3306"]
+    healthcheck: &sql_health
+      test: ["CMD", "mysql", "--protocol=tcp", "-uroot", "-proot", "-e", "SELECT 1"]
+      interval: 1s
+      timeout: 5s
+      retries: 90
+
+  mariadb:
+    image: mariadb:10.6
+    command: ["--max-allowed-packet=64M"]
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+    ports: ["127.0.0.1::3306"]
+    healthcheck: *sql_health
+
+  redis:
+    image: redis:7-alpine
+    environment:
+      REDISCLI_AUTH: &redis_password silly-test
+    command: ["redis-server", "--requirepass", *redis_password]
+    ports: ["127.0.0.1::6379"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 1s
+      timeout: 5s
+      retries: 30
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.9
+    command:
+      - /usr/local/bin/etcd
+      - --data-dir=/tmp/etcd
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://127.0.0.1:2379
+    ports: ["127.0.0.1::2379"]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/etcdctl", "endpoint", "health"]
+      interval: 1s
+      timeout: 5s
+      retries: 30

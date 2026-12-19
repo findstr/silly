@@ -64,19 +64,6 @@ jobs:
         fail_ci_if_error: false
   build-linux:
     runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8.0
-        env:
-          MYSQL_ROOT_PASSWORD: root
-        ports:
-          - 3306:3306
-        options: --health-cmd="mysqladmin ping --silent" --health-interval=10s --health-timeout=5s --health-retries=5
-      redis:
-        image: redis:alpine
-        ports:
-          - 6379:6379
-        options: --health-cmd="redis-cli ping" --health-interval=10s --health-timeout=5s --health-retries=5
     steps:
     - uses: actions/setup-go@v5
       with:
@@ -120,34 +107,12 @@ jobs:
         name: linux-lua-coverage
         fail_ci_if_error: false
 
-  build-linux-sql:
-    name: build-linux-sql
+  build-linux-integration:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - name: mysql-8.0
-            db_image: mysql:8.0
-            options: >-
-              --health-cmd="mysqladmin ping --silent" --health-interval=10s --health-timeout=5s --health-retries=5
-          - name: mariadb-10.6
-            db_image: mariadb:10.6
-            options: >-
-              --health-cmd="mysqladmin ping -uroot -proot --silent" --health-interval=10s --health-timeout=5s --health-retries=5
-    services:
-      db:
-        image: ${{ matrix.db_image }}
-        env:
-          MYSQL_ROOT_PASSWORD: root
-          MARIADB_ROOT_PASSWORD: root
-        ports:
-          - 3306:3306
-        options: ${{ matrix.options }}
-      redis:
-        image: redis:alpine
-        ports:
-          - 6379:6379
-        options: --health-cmd="redis-cli ping" --health-interval=10s --health-timeout=5s --health-retries=5
+        service: [mysql, mariadb, redis, etcd]
     steps:
     - name: Install dependencies
       run: |
@@ -156,7 +121,7 @@ jobs:
     - uses: actions/checkout@v5
       with:
         submodules: recursive
-    - name: DB-focused tests
+    - name: Run integration tests
       run: |
-        make test
-        ./silly test/test.lua --set=testmysql
+        make -j1 test
+        sh test/integration/run.sh "${{ matrix.service }}"
