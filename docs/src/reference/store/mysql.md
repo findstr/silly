@@ -70,6 +70,7 @@ local mysql = require "silly.store.mysql"
     - `max_idle_time`: `integer|nil` (可选) - 连接最大空闲时间（毫秒），0 表示不限制（默认 0）
     - `max_lifetime`: `integer|nil` (可选) - 连接最大生命周期（毫秒），0 表示不限制（默认 0）
     - `max_packet_size`: `integer|nil` (可选) - 单个接收逻辑包的字节上限，按所有分片的有效载荷合计（默认 64 MiB）。查询结果按编码后的单行计算，整个结果集可以超过此上限。超限时驱动返回错误并丢弃连接。
+    - `max_stmts`: `integer|nil` (可选) - 每条物理连接缓存的预处理语句数上限。取非负整数，默认 128，设为 0 禁用缓存。
 - **返回值**:
   - 返回数据库客户端 `db`。调用 `db:ping()`、`db:query()` 或 `db:acquire()` 时按需建立连接。
 - **示例**:
@@ -1400,10 +1401,12 @@ end)
 
 ### 7. 预处理语句缓存
 
-每条物理连接独立缓存预处理语句。在同一条连接上使用不同参数执行相同的 SQL 时，可以复用已准备的语句。
+每条物理连接按 SQL 文本缓存预处理语句。只改变参数值时可以复用缓存。连接归还后，只要物理连接还在，缓存就会保留。
+缓存已满时，驱动先在服务端关闭最久未使用的语句，再准备新语句。设置 `max_stmts = 0` 后仍会使用预处理协议，每次执行完就关闭语句。
+
+下面的示例在同一条连接上依次执行第 1、2、1、3 条语句。第 1 条刚刚复用过，因此准备第 3 条时会淘汰第 2 条。
 
 ```lua validate
-local silly = require "silly"
 local mysql = require "silly.store.mysql"
 local task = require "silly.task"
 
@@ -1412,7 +1415,7 @@ task.fork(function()
         addr = "127.0.0.1:3306",
         user = "root",
         password = "root",
-        database = "test",
+        max_stmts = 2,
     }
 
     local conn<close>, err = db:acquire()
@@ -1422,20 +1425,15 @@ task.fork(function()
         return
     end
 
-    conn:query("CREATE TEMPORARY TABLE cache_test (id INT, val INT)")
-
-    -- 首次执行：准备语句
-    conn:query("INSERT INTO cache_test VALUES (?, ?)", 1, 100)
-
-    -- 后续执行：复用已准备的语句（更快）
-    for i = 2, 100 do
-        conn:query("INSERT INTO cache_test VALUES (?, ?)", i, i * 100)
+    local sql = {"SELECT ? AS n", "SELECT ? + 1 AS n", "SELECT ? * 2 AS n"}
+    for i, index in ipairs({1, 2, 1, 3}) do
+        local rows, err = conn:query(sql[index], i)
+        if not rows then
+            print(err.message)
+            break
+        end
+        print(rows[1].n)
     end
-
-    -- 不同的 SQL 会创建新的预处理语句
-    conn:query("SELECT * FROM cache_test WHERE id = ?", 1)
-    conn:query("SELECT * FROM cache_test WHERE val > ?", 500)
-
     db:close()
 end)
 ```
@@ -1497,7 +1495,7 @@ end)
 
 ### 1. 使用预处理语句
 
-同一条物理连接上，每个不同的 SQL 字符串只需预处理一次。
+将变化的值作为参数传入，保持 SQL 文本不变。
 
 ```lua validate
 local time = require "silly.time"
@@ -1519,12 +1517,22 @@ task.fork(function()
         return
     end
 
-    conn:query("CREATE TEMPORARY TABLE perf_test (id INT, val INT)")
+    local ok, err = conn:query("CREATE TEMPORARY TABLE perf_test (id INT, val INT)")
+    if not ok then
+        db:close()
+        print(err.message)
+        return
+    end
 
     -- 高效：SQL 相同，复用预处理语句
     local start = time.monotonic()
     for i = 1, 1000 do
-        conn:query("INSERT INTO perf_test VALUES (?, ?)", i, i * 10)
+        ok, err = conn:query("INSERT INTO perf_test VALUES (?, ?)", i, i * 10)
+        if not ok then
+            db:close()
+            print(err.message)
+            return
+        end
     end
     local elapsed = time.monotonic() - start
     print(string.format("Prepared statement: %.2f ms", elapsed))

@@ -13,6 +13,7 @@
 
 ### Changed
 - Replace MySQL `pool:begin()` with `db:acquire()` followed by `conn:begin()`.
+- MySQL caches up to 128 prepared statements per connection by default. Set `max_stmts` to change the limit or use `0` to disable caching.
 - MySQL pool options `max_idle_time` and `max_lifetime` now use milliseconds, matching `connect_timeout`. Multiply existing values by 1000 to keep the same durations.
 - MySQL applies `connect_timeout` to TCP setup and enforces `max_packet_size` on each incoming logical packet. The default packet limit increases from 1 MiB to 64 MiB.
 - Remove `silly.tls.ctx.free()` and let Lua garbage collection release TLS contexts.

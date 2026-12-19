@@ -4,6 +4,7 @@ local silly = require "silly"
 local task = require "silly.task"
 local time = require "silly.time"
 local queue = require "silly.adt.queue"
+local list = require "silly.adt.list"
 local hash = require "silly.crypto.hash"
 local tcp = require "silly.net.tcp"
 local c = require "silly.store.mysql.c"
@@ -19,6 +20,7 @@ local strpack = string.pack
 local setmetatable = setmetatable
 local tremove = table.remove
 local tconcat = table.concat
+local mathtype = math.type
 local isyieldable = coroutine.isyieldable
 local timenow = time.monotonic
 local pcall = silly.pcall
@@ -33,10 +35,10 @@ local sha256 = hash.new("sha256")
 local xor = require "silly.crypto.utils".xor
 
 --- @class stmt
---- @field prepare_id number
---- @field warning_count number
---- @field param_count number
---- @field field_count number
+--- @field prepare_id integer
+--- @field param_count integer
+--- @field sql string
+--- @field session session? #only for uncached statements
 
 --- @class session #Only one coroutine may use a session at a time.
 --- @field db db
@@ -52,6 +54,7 @@ local xor = require "silly.crypto.utils".xor
 --- @field server_collation number		#server collation
 --- @field server_status number			#server status
 --- @field stmt_cache table<string, stmt>	#statement cache
+--- @field stmt_lru silly.adt.list?		#least recently used first
 --- @field is_broken boolean			#connection is broken
 --- @field in_transaction boolean		#transaction started with begin()
 
@@ -67,6 +70,7 @@ local xor = require "silly.crypto.utils".xor
 --- @field database string? #default ""
 --- @field charset string? #default _default
 --- @field max_packet_size integer? #maximum incoming logical packet in bytes, default 64 MiB
+--- @field max_stmts integer? #per session, default 128, 0 disables caching
 --- @field compact_arrays boolean? #default false
 
 --- @class eof_packet {
@@ -631,27 +635,51 @@ local function prepare(session, sql)
 	if #data < 12 then
 		return nil, protocol_error(session, "truncated prepare ok packet")
 	end
-	local prepare_id, field_count, param_count, warning_count = strunpack("<I4I2I2xI2", data, 2)
+	local prepare_id, field_count, param_count = strunpack("<I4I2I2", data, 2)
+	-- We normally keep the session after a valid ERR packet.
+	-- But the server has already created the statement. If we return
+	-- early, we lose its ID and can't close it later. So we mark the
+	-- session as broken and let the pool close it.
 	if param_count > 0 then
 		ok, err = recv_col_def_packet(session, param_count)
 		if not ok then
+			session.is_broken = true
 			return nil, err
 		end
 	end
 	if field_count > 0 then
 		ok, err = recv_col_def_packet(session, field_count)
 		if not ok then
+			session.is_broken = true
 			return nil, err
 		end
 	end
 	return {
-		type = "STMT",
 		prepare_id = prepare_id,
-		field_count = field_count or 0,
-		param_count = param_count or 0,
-		warning_count = warning_count or 0,
+		param_count = param_count,
+		sql = sql,
 	}, nil
 end
+
+-- COM_STMT_CLOSE has no response.
+local function close_stmt(session, stmt)
+	local packet = strpack("<I3Bc1I4", 5, 0, COM_STMT_CLOSE, stmt.prepare_id)
+	local ok, err = session.sock:write(packet)
+	if not ok then
+		return false, protocol_error(session, "failed to close statement: " .. err)
+	end
+	return true, nil
+end
+
+local stmt_mt = {
+	__close = function(stmt)
+		local session = stmt.session
+		if session.sock and not session.is_broken then
+			-- A failed close retires the session but preserves the execution result.
+			close_stmt(session, stmt)
+		end
+	end,
+}
 
 -------------------------------session----------------------------
 
@@ -689,20 +717,10 @@ local session_commit = command(commit_packet, false)
 local session_rollback = command(rollback_packet, false)
 
 --- @param session session
---- @param sql string
+--- @param stmt stmt
 --- @vararg any
 --- @return ok_packet|row[]|nil result, err_packet? error
-local function session_query(session, sql, ...)
-	local cache = session.stmt_cache
-	local stmt = cache[sql]
-	if not stmt then
-		local err
-		stmt, err = prepare(session, sql)
-		if not stmt then
-			return nil, err
-		end
-		cache[sql] = stmt
-	end
+local function execute(session, stmt, ...)
 	session.packet_no = -1
 	local stmt_packet = compose_stmt_execute(stmt.prepare_id, stmt.param_count, CURSOR_TYPE_NO_CURSOR, ...)
 	local querypacket = compose_packet(session, stmt_packet)
@@ -771,6 +789,44 @@ local function session_query(session, sql, ...)
 			return rows or result, nil
 		end
 	end
+end
+
+--- @param session session
+--- @param sql string
+--- @vararg any
+--- @return ok_packet|row[]|nil result, err_packet? error
+local function session_query(session, sql, ...)
+	local lru = session.stmt_lru
+	local cache = session.stmt_cache
+	if lru then
+		local stmt = cache[sql]
+		if stmt then
+			lru:moveback(stmt)
+			return execute(session, stmt, ...)
+		end
+		if lru:size() >= session.db.max_stmts then
+			-- Free a server slot before PREPARE, even if the new SQL is invalid.
+			local old = lru:popfront()
+			cache[old.sql] = nil
+			local ok, err = close_stmt(session, old)
+			if not ok then
+				return nil, err
+			end
+		end
+	end
+	local stmt, err = prepare(session, sql)
+	if not stmt then
+		return nil, err
+	end
+	if not lru then
+		-- Argument encoding can raise before EXECUTE is sent.
+		stmt.session = session
+		local stmt<close> = setmetatable(stmt, stmt_mt)
+		return execute(session, stmt, ...)
+	end
+	cache[sql] = stmt
+	lru:pushback(stmt)
+	return execute(session, stmt, ...)
 end
 
 local function wake_waiter(db)
@@ -891,6 +947,7 @@ local function session_acquire(db)
 		created_at = now,
 		returned_at = now,
 		stmt_cache = {},
+		stmt_lru = db.max_stmts > 0 and list.new() or nil,
 		is_broken = true,
 		connection_id = 0,
 		auth_plugin_name = "",
@@ -998,6 +1055,7 @@ end
 --- @field password string
 --- @field charset string
 --- @field max_packet_size integer
+--- @field max_stmts integer
 --- @field max_open_conns number
 --- @field max_idle_conns number
 --- @field max_idle_time integer #milliseconds
@@ -1086,6 +1144,12 @@ local mysql = {
 --- @return db
 function mysql.open(opts)
 	local timeout = opts.connect_timeout
+	local max_stmts = opts.max_stmts
+	if max_stmts == nil then
+		max_stmts = 128
+	elseif mathtype(max_stmts) ~= "integer" or max_stmts < 0 then
+		error("max_stmts must be a non-negative integer", 2)
+	end
 	local self = setmetatable({
 		addr = opts.addr or "127.0.0.1:3306",
 		connect_opts = timeout and {timeout = timeout},
@@ -1094,6 +1158,7 @@ function mysql.open(opts)
 		password = opts.password or "",
 		charset = strchar(CHARSET_MAP[opts.charset or "_default"]),
 		max_packet_size = opts.max_packet_size or (64 * 1024 * 1024),
+		max_stmts = max_stmts,
 		max_open_conns = opts.max_open_conns or 0,
 		max_idle_conns = opts.max_idle_conns or 0,
 		max_idle_time = opts.max_idle_time or 0,
