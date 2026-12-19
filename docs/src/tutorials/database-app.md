@@ -125,8 +125,8 @@ local db = mysql.open {
     charset = "utf8mb4",
     max_open_conns = 10,    -- 最大连接数
     max_idle_conns = 5,     -- 最大空闲连接数
-    max_idle_time = 600,    -- 空闲连接超时 (10 分钟)
-    max_lifetime = 3600,    -- 连接最大生命周期 (1 小时)
+    max_idle_time = 600000, -- 空闲连接超时 (10 分钟)
+    max_lifetime = 3600000, -- 连接最大生命周期 (1 小时)
 }
 
 task.fork(function()
@@ -896,8 +896,8 @@ curl -X POST http://127.0.0.1:8080/api/users \
 local db = mysql.open {
     max_open_conns = 10,    -- 最大并发连接数
     max_idle_conns = 5,     -- 保持 5 个空闲连接
-    max_idle_time = 600,    -- 空闲 10 分钟后关闭
-    max_lifetime = 3600,    -- 连接最多使用 1 小时
+    max_idle_time = 600000, -- 空闲 10 分钟后关闭
+    max_lifetime = 3600000, -- 连接最多使用 1 小时
 }
 ```
 

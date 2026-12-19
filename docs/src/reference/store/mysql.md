@@ -63,14 +63,15 @@ local mysql = require "silly.store.mysql"
 - **参数**:
   - `opts`: `table` - 连接池配置表
     - `addr`: `string` - 数据库地址，格式 `"host:port"`（默认 `"127.0.0.1:3306"`）
+    - `connect_timeout`: `integer|nil` (可选) - TCP 建连超时（毫秒）；不设置时不指定建连期限
     - `user`: `string` - 用户名
     - `password`: `string` - 密码
     - `database`: `string|nil` (可选) - 数据库名（默认空）
     - `charset`: `string|nil` (可选) - 字符集（默认 `"_default"`，推荐 `"utf8mb4"`）
     - `max_open_conns`: `integer|nil` (可选) - 最大打开连接数，0 表示无限制（默认 0）
     - `max_idle_conns`: `integer|nil` (可选) - 最大空闲连接数（默认 0）
-    - `max_idle_time`: `integer|nil` (可选) - 连接最大空闲时间（秒），0 表示不限制（默认 0）
-    - `max_lifetime`: `integer|nil` (可选) - 连接最大生命周期（秒），0 表示不限制（默认 0）
+    - `max_idle_time`: `integer|nil` (可选) - 连接最大空闲时间（毫秒），0 表示不限制（默认 0）
+    - `max_lifetime`: `integer|nil` (可选) - 连接最大生命周期（毫秒），0 表示不限制（默认 0）
     - `max_packet_size`: `integer|nil` (可选) - 单个接收逻辑包的字节上限，按所有分片的有效载荷合计（默认 64 MiB）。查询结果按编码后的单行计算，整个结果集可以超过此上限。超限时驱动返回错误并丢弃连接。
 - **返回值**:
   - 成功: `pool` - MySQL 连接池对象
@@ -91,8 +92,8 @@ task.fork(function()
         charset = "utf8mb4",
         max_open_conns = 10,
         max_idle_conns = 5,
-        max_idle_time = 60,
-        max_lifetime = 3600,
+        max_idle_time = 60000,
+        max_lifetime = 3600000,
     }
 
     local ok, err = pool:ping()
@@ -754,9 +755,9 @@ task.fork(function()
         -- 保持 5 个空闲连接以快速响应
         max_idle_conns = 5,
         -- 空闲连接 10 分钟后关闭
-        max_idle_time = 600,
+        max_idle_time = 600000,
         -- 连接最多使用 1 小时
-        max_lifetime = 3600,
+        max_lifetime = 3600000,
         -- 单个接收逻辑包上限为 64 MiB
         max_packet_size = 64 * 1024 * 1024,
     }
@@ -1409,8 +1410,8 @@ local db_low = mysql.open {
     password = "root",
     max_open_conns = 5,
     max_idle_conns = 2,
-    max_idle_time = 300,  -- 5 分钟
-    max_lifetime = 1800,  -- 30 分钟
+    max_idle_time = 300000, -- 5 分钟
+    max_lifetime = 1800000, -- 30 分钟
 }
 
 -- 中等负载应用（如小型 API 服务）
@@ -1420,8 +1421,8 @@ local db_medium = mysql.open {
     password = "root",
     max_open_conns = 20,
     max_idle_conns = 5,
-    max_idle_time = 600,   -- 10 分钟
-    max_lifetime = 3600,   -- 1 小时
+    max_idle_time = 600000, -- 10 分钟
+    max_lifetime = 3600000, -- 1 小时
 }
 
 -- 高负载应用（如大型 Web 服务）
@@ -1431,8 +1432,8 @@ local db_high = mysql.open {
     password = "root",
     max_open_conns = 100,
     max_idle_conns = 20,
-    max_idle_time = 300,   -- 5 分钟（快速释放）
-    max_lifetime = 3600,   -- 1 小时
+    max_idle_time = 300000, -- 5 分钟（快速释放）
+    max_lifetime = 3600000, -- 1 小时
 }
 
 local task = require "silly.task"

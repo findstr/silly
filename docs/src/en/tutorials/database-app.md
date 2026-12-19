@@ -125,8 +125,8 @@ local db = mysql.open {
     charset = "utf8mb4",
     max_open_conns = 10,    -- Maximum connections
     max_idle_conns = 5,     -- Maximum idle connections
-    max_idle_time = 600,    -- Idle connection timeout (10 minutes)
-    max_lifetime = 3600,    -- Connection maximum lifetime (1 hour)
+    max_idle_time = 600000, -- Idle connection timeout (10 minutes)
+    max_lifetime = 3600000, -- Connection maximum lifetime (1 hour)
 }
 
 task.fork(function()
@@ -896,8 +896,8 @@ curl -X POST http://127.0.0.1:8080/api/users \
 local db = mysql.open {
     max_open_conns = 10,    -- Maximum concurrent connections
     max_idle_conns = 5,     -- Keep 5 idle connections
-    max_idle_time = 600,    -- Close after 10 minutes idle
-    max_lifetime = 3600,    -- Connection max lifetime 1 hour
+    max_idle_time = 600000, -- Close after 10 minutes idle
+    max_lifetime = 3600000, -- Connection max lifetime 1 hour
 }
 ```
 

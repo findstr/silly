@@ -537,8 +537,8 @@ testaux.case("Test 12: Connection pool lifecycle tests", function()
 		user = "root",
 		password = "root",
 		max_idle_conns = 2,
-		max_idle_time = 1, -- 1 second idle timeout
-		max_lifetime = 3  -- 3 seconds max lifetime
+		max_idle_time = 1000,
+		max_lifetime = 3000,
 	}
 
 	-- Test idle connection reuse
@@ -622,25 +622,7 @@ testaux.case("Test 14: Prepared statement tests", function()
 	pool:close()
 end)
 
--- Test 15: Connection leak detection
-do
-	local pool = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		max_open_conns = 2
-	}
-
-	-- Create heavy queries to exhaust connection pool
-	pool:query("SELECT SLEEP(1)")
-	pool:query("SELECT SLEEP(1)")
-
-	local start = time.now()
-	local third_query = pool:query("SELECT 1") -- Should be queued
-	local stop = time.now()
-	testaux.assertneq(stop - start, 500, "Test 15: Should queue requests when pool is full")
-	pool:close()
-end
+-- Test 15 uses the protocol peer below.
 
 -- Test 16: test mysql query table field
 testaux.case("Test 16: test mysql query table field", function()
@@ -1432,29 +1414,7 @@ testaux.case("Test 39: test prepared statement with all NULL parameters", functi
 	pool:close()
 end)
 
--- Test 40: test auto-reconnect after connection close
-do
-	local pool = mysql.open {
-		addr = "127.0.0.1:3306",
-		user = "root",
-		password = "root",
-		database = "test",
-		max_idle_conns = 0,  -- Don't cache connections
-	}
-
-	-- First query
-	local res, err = pool:query("SELECT 1")
-	testaux.assertneq(res, nil, "Test 40.1: First query should succeed")
-
-	-- Force connection timeout by waiting
-	time.sleep(2000)
-
-	-- Second query should auto-reconnect
-	res, err = pool:query("SELECT 2")
-	testaux.assertneq(res, nil, "Test 40.2: Should auto-reconnect")
-
-	pool:close()
-end
+-- Test 40 uses the protocol peer below.
 
 -- Test 41: test transaction auto-rollback on connection close without explicit commit/rollback
 testaux.case("Test 41: test transaction auto-rollback on connection close without explicit commit/rollback", function()
@@ -1486,7 +1446,7 @@ testaux.case("Test 41: test transaction auto-rollback on connection close withou
 		testaux.asserteq(#res, 1, "Test 41.4: Should see data within transaction")
 
 		-- Close transaction connection WITHOUT commit/rollback
-		-- This should trigger automatic rollback via conn_close()
+		-- This should trigger automatic rollback via conn_release()
 		tx:close()
 	end
 
@@ -1715,6 +1675,215 @@ hQIDAQAB
 		end
 		assert(ok, err)
 	end
+
+	testaux.case("Test 15: A queued request resumes when capacity is returned", function()
+		withpeer(33115, {max_idle_conns = 0}, function(sock)
+			login(sock)
+			assert(readmessage(sock) == "\3BEGIN")
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock) == "\3COMMIT")
+			sendmessage(sock, OK_PACKET, 1)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			local tx = assert(pool:begin())
+			local done = forkresult(function()
+				return pool:ping()
+			end)
+			testaux.asserteq(pool.waiting_for_conn:size(), 1, "Test 15.1: Wait for the only session")
+			assert(tx:commit())
+			tx:close()
+			assert(awaitresult(done, "queued request"))
+			testaux.asserteq(pool.open_count, 0, "Test 15.2: Final release frees the slot")
+		end)
+	end)
+
+	testaux.case("Test 40: Replace an idle connection after server EOF", function()
+		local errno = require "silly.errno"
+		local release = channel.new()
+		local attempts = 0
+		withpeer(33140, nil, function(sock)
+			attempts = attempts + 1
+			login(sock)
+			assert(readmessage(sock) == "\x0e")
+			sendmessage(sock, OK_PACKET, 1)
+			if attempts == 1 then
+				testaux.await(release, "connection returned to the idle pool")
+			end
+		end, function(pool)
+			assert(pool:ping())
+			local idle = pool.conns_idle[1].fd
+			release:push(true)
+			local data, err = idle:read(1, 3000)
+			assert(not data and err == errno.EOF, "idle socket received server EOF")
+			local ok, perr = pool:ping()
+			assert(ok, perr and perr.message)
+			testaux.asserteq(attempts, 2, "Test 40.1: First request after EOF uses a new session")
+			testaux.asserteq(pool.open_count, 1, "Test 40.2: Retire the previous session once")
+		end)
+	end)
+
+	testaux.case("Test 45.1: Idle expiration releases pool capacity", function()
+		local pool = openpool {max_idle_time = 1000}
+		assert(pool:ping())
+		testaux.elapse(2200)
+		testaux.asserteq(pool.open_count, 0, "Test 45.1: Expired connection is not counted")
+		assert(awaitresult(forkresult(function()
+			return pool:ping()
+		end), "replacement after idle expiration"))
+		pool:close()
+	end)
+
+	testaux.case("Test 45.2: Lifetime expiration uses creation time", function()
+		local pool = openpool {max_open_conns = 0, max_lifetime = 60000}
+		assert(pool:ping())
+		local old = pool.conns_idle[1]
+		local sock = old.fd
+		old.created_at = old.created_at - 60000
+		assert(pool:ping())
+		testaux.assertneq(pool.conns_idle[1].fd, sock, "Test 45.2: Lifetime is independent of return time")
+		testaux.asserteq(pool.open_count, 1, "Test 45.3: Replacing expired connection preserves count")
+		pool:close()
+	end)
+
+	testaux.case("Test 45.3: Idle time and lifetime use millisecond boundaries", function()
+		local now = 990
+		local monotonic = time.monotonic
+		time.monotonic = function()
+			return now
+		end
+		local ok, driver = pcall(dofile, "lualib/silly/store/mysql.lua")
+		time.monotonic = monotonic
+		assert(ok, driver)
+		local attempts = 0
+		withpeer(33145, {max_idle_time = 25, max_lifetime = 40}, function(sock)
+			attempts = attempts + 1
+			local session = attempts
+			login(sock)
+			local pings = session == 1 and 2 or 1
+			for _ = 1, pings do
+				assert(readmessage(sock) == "\x0e")
+				sendmessage(sock, OK_PACKET, 1)
+			end
+			if session < 3 then
+				assert(readmessage(sock) == "\x01", "expired session should receive COM_QUIT")
+			end
+		end, function(pool)
+			assert(pool:ping())
+			now = 1010
+			assert(pool:ping())
+			testaux.asserteq(attempts, 1, "Test 45.3: Reuse a 20 ms old connection")
+			now = 1030
+			assert(pool:ping())
+			testaux.asserteq(attempts, 2, "Test 45.3: Expire at 40 ms with only 20 ms idle")
+			now = 1055
+			assert(pool:ping())
+			testaux.asserteq(attempts, 3, "Test 45.3: Expire after 25 ms idle")
+		end, driver)
+	end)
+
+	testaux.case("Test 46: Broken connection releases a waiting request", function()
+		local pool = openpool()
+		local tx = assert(pool:begin())
+		local done = forkresult(function()
+			return pool:ping()
+		end)
+		tx.fd:close()
+		local ok = tx:ping()
+		assert(not ok)
+		tx:close()
+		local ok, err = awaitresult(done, "waiter after broken connection")
+		assert(ok, err and err.message)
+		pool:close()
+	end)
+
+	testaux.case("Test 46.1: Failed login releases capacity to the next waiter", function()
+		local authenticating, release = channel.new(), channel.new()
+		local attempts = 0
+		withpeer(33146, nil, function(sock)
+			attempts = attempts + 1
+			if attempts == 1 then
+				greeting(sock)
+				authenticating:push(true)
+				testaux.await(release, "release failed login")
+				sendmessage(sock, "\xff" .. string.pack("<I2", 1045) .. "#28000Access denied", 2)
+			else
+				login(sock)
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			local first = forkresult(function()
+				return pool:ping()
+			end)
+			testaux.await(authenticating, "first login is in flight")
+			local second = forkresult(function()
+				return pool:ping()
+			end)
+			release:push(true)
+			local result, err = awaitresult(first, "failed login returns")
+			testaux.asserteq(result, nil, "Test 46.1: Failed login is rejected")
+			testaux.asserteq(err.errno, 1045, "Test 46.2: Preserve login error")
+			assert(awaitresult(second, "waiter after failed login"))
+			testaux.asserteq(attempts, 2, "Test 46.3: Waiter creates a replacement connection")
+		end)
+	end)
+
+	testaux.case("Test 47: Pool close rejects waiting and subsequent requests", function()
+		local pool = openpool()
+		local tx = assert(pool:begin())
+		local done = forkresult(function()
+			return pool:query("SELECT 1")
+		end)
+		pool:close()
+		local result, err = awaitresult(done, "waiter after pool close")
+		testaux.asserteq(result, nil, "Test 47.1: Waiting query cannot execute after close")
+		testaux.asserteq(err.message, "pool is closed", "Test 47.2: Waiting query reports pool closure")
+		for _, method in ipairs({"ping", "begin", "query"}) do
+			local result, err = pool[method](pool, "SELECT 1")
+			testaux.asserteq(result, nil, "Test 47.3: Closed pool rejects " .. method)
+			testaux.asserteq(err.message, "pool is closed", "Test 47.4: Closed pool error")
+		end
+		tx:close()
+	end)
+
+	testaux.case("Test 48: Pool close wins an in-flight handshake", function()
+		local errno = require "silly.errno"
+		local authenticating, closed = channel.new(), channel.new()
+		withpeer(33148, nil, function(sock)
+			greeting(sock)
+			authenticating:push(true)
+			-- Withhold the login response until the client closes the socket.
+			local data, err = sock:read(1)
+			closed:push({data, err})
+		end, function(pool)
+			local done = forkresult(function()
+				return pool:ping()
+			end)
+			testaux.await(authenticating, "peer received the handshake response")
+			local waiters = {}
+			for i = 1, 2 do
+				waiters[i] = forkresult(function()
+					return pool:ping()
+				end)
+			end
+			testaux.asserteq(pool.waiting_for_conn:size(), 2, "Test 48.6: Queue behind the handshake")
+			pool:close()
+			testaux.asserteq(pool.waiting_for_conn:size(), 0, "Test 48.7: Drain all waiters on close")
+			for _, waiter in ipairs(waiters) do
+				local result, err = awaitresult(waiter, "queued ping after pool close")
+				testaux.asserteq(result, nil, "Test 48.8: Reject queued ping")
+				testaux.asserteq(err.message, "pool is closed", "Test 48.9: Notify each waiter")
+			end
+			local result, err = awaitresult(done, "handshake after pool close")
+			testaux.asserteq(result, nil, "Test 48.1: Closing pool cancels acquisition")
+			testaux.asserteq(err.message, "pool is closed", "Test 48.2: Handshake reports pool closure")
+			testaux.asserteq(pool.open_count, 0, "Test 48.3: Release the handshake slot once")
+			local peer = testaux.await(closed, "peer saw the handshake socket close")
+			testaux.asserteq(peer[1], nil, "Test 48.4: No command during authentication")
+			testaux.asserteq(peer[2], errno.EOF, "Test 48.5: Client closed the socket")
+		end)
+	end)
 
 	testaux.case("Test 50: Native authentication without lenenc capability", function()
 		withpeer(33150, nil, function(sock)
@@ -2222,6 +2391,20 @@ hQIDAQAB
 		end)
 	end)
 
+	testaux.case("Test 62: Invalid parameters retire their acquired session", function()
+		local pool = openpool()
+		assert_error(function()
+			pool:query("SELECT ?", {})
+		end, "invalid parameter type", "Test 62.1: Reject unsupported parameter type")
+		testaux.asserteq(pool.open_count, 0, "Test 62.2: Error does not leak a pool slot")
+		assert_error(function()
+			pool:query("SELECT ?", 1, 2)
+		end, "require param_count", "Test 62.3: Reject incorrect parameter count")
+		testaux.asserteq(pool.open_count, 0, "Test 62.4: Argument mismatch does not leak a pool slot")
+		assert(pool:ping())
+		pool:close()
+	end)
+
 	testaux.case("Test 63: EOF during result metadata retires the session", function()
 		local attempts = 0
 		withpeer(33188, nil, function(sock)
@@ -2242,6 +2425,44 @@ hQIDAQAB
 			testaux.asserteq(pool.open_count, 0, "Test 63.3: Failed reader releases its slot")
 			assert(pool:ping())
 			testaux.asserteq(attempts, 2, "Test 63.4: Subsequent request uses a fresh session")
+		end)
+	end)
+
+	testaux.case("Test 64: Failed automatic rollback wakes a waiting request", function()
+		local attempts = 0
+		withpeer(33189, nil, function(sock)
+			attempts = attempts + 1
+			login(sock)
+			if attempts == 1 then
+				assert(readmessage(sock) == "\3BEGIN")
+				sendmessage(sock, "\0\0\0\3\0\0\0", 1)
+				assert(readmessage(sock) == "\3ROLLBACK")
+				sendmessage(sock, "\xff" .. string.pack("<I2", 1317) .. "#70100Rollback interrupted", 1)
+			else
+				assert(readmessage(sock):byte() == 0x0e)
+				sendmessage(sock, OK_PACKET, 1)
+			end
+		end, function(pool)
+			local tx = assert(pool:begin())
+			local done = forkresult(function()
+				return pool:ping()
+			end)
+			tx:close()
+			assert(awaitresult(done, "waiter after failed rollback"))
+			testaux.asserteq(attempts, 2, "Test 64.1: Failed rollback session is not reused")
+			testaux.asserteq(pool.open_count, 1, "Test 64.2: Replacement owns the single pool slot")
+		end)
+	end)
+
+	testaux.case("Test 66: Negative max_open_conns keeps the pool unlimited", function()
+		withpeer(33195, {max_open_conns = -1}, function(sock)
+			login(sock)
+			assert(readmessage(sock):byte() == 0x0e)
+			sendmessage(sock, OK_PACKET, 1)
+		end, function(pool)
+			assert(awaitresult(forkresult(function()
+				return pool:ping()
+			end), "ping with negative limit"))
 		end)
 	end)
 
@@ -2387,6 +2608,22 @@ hQIDAQAB
 		end)
 	end)
 
+	testaux.case("Test 76: TCP failure during pool close preserves the connect error", function()
+		local errno = require "silly.errno"
+		local pool = openpool()
+		local connect = tcp.connect
+		tcp.connect = function()
+			pool:close()
+			return nil, errno.TIMEDOUT
+		end
+		local called, result, err = pcall(pool.ping, pool)
+		tcp.connect = connect
+		assert(called, result)
+		testaux.asserteq(result, nil, "Test 76.1: Connection failed")
+		testaux.asserteq(pool.open_count, 0, "Test 76.2: Release the connection slot")
+		testaux.assertcontains(err.message, errno.TIMEDOUT, "Test 76.3: Preserve the TCP error")
+	end)
+
 	testaux.case("Test 77: Malformed handshakes release the login slot", function()
 		local cases = {
 			{packet = "\x0a8.0.0", err = "unfinished string"},
@@ -2415,6 +2652,7 @@ hQIDAQAB
 				local result, err = pool:ping()
 				testaux.asserteq(result, nil, "Test 77.1: Reject malformed login")
 				testaux.assertcontains(err.message, case.err, "Test 77.2: Report handshake error")
+				testaux.asserteq(next(pool.connecting), nil, "Test 77.3: Detach failed login")
 				testaux.asserteq(pool.open_count, 0, "Test 77.4: Release failed session")
 			end
 		end)
@@ -2454,6 +2692,7 @@ hQIDAQAB
 			local result, err = pool:ping()
 			testaux.asserteq(result, nil, "Test 79.1: Reject invalid login")
 			testaux.asserteq(err.type, "ERR", "Test 79.2: Return a login error")
+			testaux.asserteq(next(pool.connecting), nil, "Test 79.3: Detach failed login")
 			testaux.asserteq(pool.open_count, 0, "Test 79.4: Release failed session")
 		end)
 	end)

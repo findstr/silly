@@ -3,6 +3,7 @@
 local silly = require "silly"
 local task = require "silly.task"
 local time = require "silly.time"
+local queue = require "silly.adt.queue"
 local hash = require "silly.crypto.hash"
 local tcp = require "silly.net.tcp"
 local c = require "silly.store.mysql.c"
@@ -17,12 +18,13 @@ local strpack = string.pack
 local setmetatable = setmetatable
 local tremove = table.remove
 local tconcat = table.concat
+local isyieldable = coroutine.isyieldable
 local timenow = time.monotonic
 local pcall = silly.pcall
-
-local tcp_connect = tcp.connect
-local tcp_close = tcp.close
-local tcp_write = tcp.write
+local qnew = queue.new
+local qpush = queue.push
+local qpop = queue.pop
+local qsize = queue.size
 
 local digest = hash.digest
 local sha1 = hash.new("sha1")
@@ -49,7 +51,7 @@ local pmt
 --- @field connection_id number			#connection id
 --- @field packet_no number			#packet number
 --- @field created_at number			#connection created time
---- @field returned_at number			#connection returned time
+--- @field returned_at number			#last return time when idle timeout is enabled
 --- @field protocol_version number		#protocol version
 --- @field server_version string		#server version
 --- @field server_capabilities number		#server capabilities
@@ -61,6 +63,7 @@ local pmt
 
 --- @class pool
 --- @field addr string
+--- @field connect_opts silly.net.tcp.connect.opts?
 --- @field database string
 --- @field user string
 --- @field password string
@@ -68,21 +71,24 @@ local pmt
 --- @field max_packet_size integer
 --- @field max_open_conns number
 --- @field max_idle_conns number
---- @field max_idle_time number
---- @field max_lifetime number
+--- @field max_idle_time integer #milliseconds
+--- @field max_lifetime integer #milliseconds
 --- @field conns_idle conn[]
+--- @field connecting table<conn, boolean> #sessions waiting for MySQL authentication
 --- @field open_count number
---- @field waiting_for_conn thread[]
+--- @field waiting_for_conn silly.adt.queue<thread>
 --- @field is_closed boolean
+--- @field timer integer?
 
 --- @class open_opts
 --- @field addr string  #host:port
+--- @field connect_timeout integer? #TCP connection timeout in milliseconds
 --- @field user string
 --- @field password string
 --- @field max_open_conns number? #default 0
 --- @field max_idle_conns number? #default 0
---- @field max_idle_time number? #default 0
---- @field max_lifetime number? #default 0
+--- @field max_idle_time integer? #milliseconds, default 0 (unlimited)
+--- @field max_lifetime integer? #milliseconds, default 0 (unlimited)
 --- @field database string? #default ""
 --- @field charset string? #default _default
 --- @field max_packet_size integer? #maximum incoming logical packet in bytes, default 64 MiB
@@ -790,73 +796,95 @@ local function conn_query(conn, sql, ...)
 	end
 end
 
---- @param conn conn
-local function conn_close(conn)
-	local pool = conn.pool
-	if not conn.is_autocommit then
-		conn_rollback(conn)
+local function wake_waiter(pool)
+	local co = qpop(pool.waiting_for_conn)
+	if co then
+		task.wakeup(co)
 	end
-	if not pool.is_closed and not conn.is_broken then
-		-- try waktup waiting conn
-		local waiting_for_conn = pool.waiting_for_conn
-		if #waiting_for_conn > 0 then
-			local co = tremove(waiting_for_conn)
-			if co then
-				task.wakeup(co, conn)
-			end
-			return
-		end
-		-- trye return to pool
-		local conns_idle = pool.conns_idle
-		if #conns_idle < pool.max_idle_conns then
-			conn.returned_at = timenow() // 1000
-			conns_idle[#conns_idle + 1] = conn
-			return
-		end
-	end
-	pool.open_count = pool.open_count - 1
+end
+
+local function conn_destroy(conn)
 	local fd = conn.fd
+	if not fd then
+		return
+	end
+	local pool = conn.pool
 	conn.fd = nil
-	tcp_write(fd, quit_packet)
-	tcp_close(fd)
+	pool.open_count = pool.open_count - 1
+	if not conn.is_broken and fd:isalive() then
+		fd:write(quit_packet)
+	end
+	fd:close()
+	wake_waiter(pool)
+end
+
+--- @param conn conn
+local function conn_release(conn, err)
+	if not conn.fd then
+		return
+	end
+	local in_tx = not conn.is_autocommit
+	-- coroutine.close cannot wait for a ROLLBACK response.
+	if err ~= nil or (in_tx and not isyieldable()) then
+		conn.is_broken = true
+	end
+	local pool = conn.pool
+	if in_tx and not conn.is_broken then
+		if not conn_rollback(conn) then
+			conn.is_broken = true
+		end
+	end
+	if pool.is_closed or conn.is_broken then
+		return conn_destroy(conn)
+	end
+	local conns_idle = pool.conns_idle
+	if #conns_idle >= pool.max_idle_conns and qsize(pool.waiting_for_conn) == 0 then
+		return conn_destroy(conn)
+	end
+	if pool.max_idle_time > 0 then
+		conn.returned_at = timenow()
+	end
+	conns_idle[#conns_idle + 1] = conn
+	wake_waiter(pool)
 end
 
 --- @param pool pool
 --- @return conn? conn, err_packet? error
 local function conn_new(pool)
-	local lifetime_since
-	local now = timenow() // 1000
-	local conns_idle = pool.conns_idle
-	local max_lifetime = pool.max_lifetime
-	if max_lifetime > 0 then
-		lifetime_since = now - max_lifetime
-	end
-	while #conns_idle > 0 do
-		local conn = tremove(conns_idle)
-		if not conn then
+	local now
+	while true do
+		if pool.is_closed then
+			return nil, {type = "ERR", message = "pool is closed"}
+		end
+		local lifetime = pool.max_lifetime
+		local idle_time = pool.max_idle_time
+		now = (lifetime > 0 or idle_time > 0) and timenow()
+		local conns_idle = pool.conns_idle
+		while #conns_idle > 0 do
+			local conn = tremove(conns_idle)
+			local fd = not conn.is_broken and conn.fd
+			if fd and fd:isalive() then
+				local expired = lifetime > 0 and now - conn.created_at >= lifetime or
+					idle_time > 0 and now - conn.returned_at >= idle_time
+				if not expired then
+					return conn
+				end
+			end
+			conn_destroy(conn)
+		end
+		local max_open = pool.max_open_conns
+		if max_open <= 0 or pool.open_count < max_open then
 			break
 		end
-		if not lifetime_since or conn.returned_at > lifetime_since then
-			return conn
-		end
-		--- old conn will be closed
-		tcp_close(conn.fd)
-		conn.fd = nil
+		qpush(pool.waiting_for_conn, task.running())
+		task.wait()
 	end
-	local max_open_conns = pool.max_open_conns
-	if max_open_conns > 0 and pool.open_count >= max_open_conns then
-		local co = task.running()
-		local waiting_for_conn = pool.waiting_for_conn
-		waiting_for_conn[#waiting_for_conn + 1] = co
-		local conn = task.wait()
-		if conn then
-			return conn
-		end
-	end
+	now = now or timenow()
 	pool.open_count = pool.open_count + 1
-	local fd , err = tcp_connect(pool.addr)
+	local fd, err = tcp.connect(pool.addr, pool.connect_opts)
 	if not fd then
 		pool.open_count = pool.open_count - 1
+		wake_waiter(pool)
 		return nil, {
 			type = "ERR",
 			message = "connect to " .. pool.addr .. " failed: " .. err
@@ -879,42 +907,42 @@ local function conn_new(pool)
 		auth_plugin_name = "",
 		is_autocommit = true,
 	}, cmt)
+	if pool.is_closed then
+		conn_destroy(conn)
+		return nil, {type = "ERR", message = "pool is closed"}
+	end
+	pool.connecting[conn] = true
 	-- Packing, unpacking and computing the login token can raise.
 	local ok, result, err = pcall(conn_login, conn)
-	if not ok or not result then
-		conn_close(conn)
-		if not ok then
-			return nil, {type = "ERR", message = result}
-		end
-		return nil, err
+	pool.connecting[conn] = nil
+	if pool.is_closed then
+		-- pool_close already destroyed the connection during login.
+		return nil, {type = "ERR", message = "pool is closed"}
 	end
-	return conn, nil
+	if ok and result then
+		return conn, nil
+	end
+	conn_destroy(conn)
+	if not ok then
+		return nil, {type = "ERR", message = result}
+	end
+	return nil, err
 end
 
 --------------------------connection pool--------------------------
 --- @param pool pool
 local function pool_clear(pool)
-	if pool.is_closed then
-		return
-	end
-	local now = timenow() // 1000
-	local idle_since, created_since
-	local max_idle_time = pool.max_idle_time
-	local max_lifetime = pool.max_lifetime
-	if max_idle_time > 0 then
-		idle_since = now - max_idle_time
-	end
-	if max_lifetime > 0 then
-		created_since = now - max_lifetime
-	end
+	pool.timer = nil
+	local now = timenow()
+	local lifetime = pool.max_lifetime
+	local idle_time = pool.max_idle_time
 	local conns_idle = pool.conns_idle
 	local wi = 1
 	for i = 1, #conns_idle do
 		local conn = conns_idle[i]
-		if idle_since and conn.returned_at < idle_since or
-			created_since and conn.created_at < created_since then
-			tcp_close(conn.fd)
-			conn.fd = nil
+		if lifetime > 0 and now - conn.created_at >= lifetime or
+			idle_time > 0 and now - conn.returned_at >= idle_time then
+			conn_destroy(conn)
 		else
 			conns_idle[wi] = conn
 			wi = wi + 1
@@ -923,35 +951,47 @@ local function pool_clear(pool)
 	for i = wi, #conns_idle do -- clear old conn
 		conns_idle[i] = nil
 	end
-	time.after(1000, pool_clear, pool)
+	pool.timer = time.after(1000, pool_clear, pool)
 end
 
 --- @param self pool
 local function pool_close(self)
+	if self.is_closed then
+		return
+	end
 	self.is_closed = true
+	if self.timer then
+		time.cancel(self.timer)
+		self.timer = nil
+	end
+	-- Drain the waiters before conn_destroy tries to wake one.
+	local waiting_for_conn = self.waiting_for_conn
+	while true do
+		local co = qpop(waiting_for_conn)
+		if not co then
+			break
+		end
+		task.wakeup(co)
+	end
+	for conn in pairs(self.connecting) do
+		self.connecting[conn] = nil
+		conn_destroy(conn)
+	end
 	local conns_idle = self.conns_idle
 	for i = 1, #conns_idle do
 		local conn = conns_idle[i]
-		local fd = conn.fd
-		if fd then
-			conn.fd = nil
-			tcp_close(fd)
-		end
 		conns_idle[i] = nil
-	end
-	local waiting_for_conn = self.waiting_for_conn
-	for i = 1, #waiting_for_conn do
-		local co = waiting_for_conn[i]
-		waiting_for_conn[i] = nil
-		task.wakeup(co)
+		conn_destroy(conn)
 	end
 end
 
 --- @param opts open_opts
 --- @return pool
 local function pool_open(opts)
+	local timeout = opts.connect_timeout
 	local pool = setmetatable({
 		addr = opts.addr or "127.0.0.1:3306",
+		connect_opts = timeout and {timeout = timeout},
 		database = opts.database or "",
 		user = opts.user or "",
 		password = opts.password or "",
@@ -963,11 +1003,13 @@ local function pool_open(opts)
 		max_lifetime = opts.max_lifetime or 0,
 		open_count = 0,
 		conns_idle = {},
-		waiting_for_conn = {},
+		connecting = {},
+		waiting_for_conn = qnew(),
 		is_closed = false,
+		timer = nil,
 	}, pmt)
 	if pool.max_idle_time > 0 or pool.max_lifetime > 0 then
-		time.after(1000, pool_clear, pool)
+		pool.timer = time.after(1000, pool_clear, pool)
 	end
 	return pool
 end
@@ -985,14 +1027,8 @@ end
 --- @param self pool
 --- @param sql string
 --- @vararg any
---- @return ok_packet|row[]? result, err_packet? error
+--- @return ok_packet|row[]|nil result, err_packet? error
 local function pool_query(self, sql, ...)
-	if self.is_closed then
-		return nil, {
-			type = "ERR",
-			message = "pool is closed",
-		}
-	end
 	local conn<close>, err = conn_new(self)
 	if not conn then
 		return nil, err
@@ -1009,7 +1045,7 @@ local function pool_begin(self)
 	end
 	local ok, err = conn_begin(conn)
 	if not ok then
-		conn_close(conn)
+		conn_release(conn)
 		return nil, err
 	end
 	conn.is_autocommit = false
@@ -1020,7 +1056,7 @@ end
 
 --- @class conn
 C = {
-	close = conn_close,
+	close = conn_release,
 	ping = conn_ping,
 	query = conn_query,
 	commit = conn_commit,
@@ -1029,15 +1065,15 @@ C = {
 
 cmt = {
 	__index = C,
-	__close = conn_close,
+	__close = conn_release,
 	__gc = function(conn)
 		local fd = conn.fd
-		if fd then
-			logger.error("[silly.store.mysql] connection leaked", fd)
-			conn.fd = nil
-			local ok = tcp_close(fd)
+		if not fd then
+			return
 		end
-	end
+		logger.error("[silly.store.mysql] connection leaked", fd)
+		conn_destroy(conn)
+	end,
 }
 
 

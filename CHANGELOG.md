@@ -11,6 +11,7 @@
 - `client.close()` to gracefully shut down pooled connections.
 
 ### Changed
+- MySQL pool options `max_idle_time` and `max_lifetime` now use milliseconds, matching `connect_timeout`. Multiply existing values by 1000 to keep the same durations.
 - MySQL now enforces `max_packet_size` on each incoming logical packet and raises the default from 1 MiB to 64 MiB.
 - Remove `silly.tls.ctx.free()` and let Lua garbage collection release TLS contexts.
 - TLS writes read fragment arrays directly, bypassing `__len` and `__index`.

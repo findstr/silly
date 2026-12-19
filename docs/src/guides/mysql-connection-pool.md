@@ -81,8 +81,8 @@ local pool = mysql.open {
     -- 连接池参数
     max_open_conns = 20,    -- 最大打开连接数（0 = 无限制）
     max_idle_conns = 5,     -- 最大空闲连接数（0 = 无限制）
-    max_idle_time = 600,    -- 空闲连接超时时间（秒，0 = 不超时）
-    max_lifetime = 3600,    -- 连接最大生命周期（秒，0 = 不限制）
+    max_idle_time = 600000, -- 空闲连接超时时间（毫秒，0 = 不超时）
+    max_lifetime = 3600000, -- 连接最大生命周期（毫秒，0 = 不限制）
     max_packet_size = 64 * 1024 * 1024,  -- 单个接收逻辑包的字节上限（默认 64 MiB）
 }
 ```
@@ -131,37 +131,38 @@ max_idle_conns = max_open_conns × 0.3
 
 #### max_idle_time（空闲超时）
 
-空闲连接在池中保持的最长时间。
+连接归还到池中后可保持空闲的最长时间，单位为毫秒。默认值 0 表示不限制。
+连接池在复用连接前检查是否过期，并每秒清理一次过期的空闲连接。
 
 ```lua
--- 设置为 600 秒（10 分钟）
-max_idle_time = 600
+-- 10 分钟
+max_idle_time = 600000
 
--- 空闲超过 10 分钟的连接会被关闭
+-- 连接空闲满 10 分钟后，连接池会在下次检查时将其关闭
 ```
 
 **如何选择**：
-- **频繁访问**：600-1800 秒（10-30 分钟）
-- **偶尔访问**：60-300 秒（1-5 分钟）
-- **需要检测断线**：300 秒（MySQL `wait_timeout` 通常 28800 秒）
+- **频繁访问**：10–30 分钟（600000–1800000 毫秒）
+- **偶尔访问**：1–5 分钟（60000–300000 毫秒）
+- **需要检测断线**：5 分钟（300000 毫秒）
+
+MySQL 的 `wait_timeout` 以秒为单位。若希望连接池先于服务端回收空闲连接，建议将 `max_idle_time` 设为小于 `wait_timeout * 1000` 的正值。
 
 #### max_lifetime（连接生命周期）
 
-连接的最大存活时间（无论是否空闲）。
+从创建连接时开始计算的最长使用时间，单位为毫秒。默认值 0 表示不限制。
 
 ```lua
--- 设置为 3600 秒（1 小时）
-max_lifetime = 3600
+-- 1 小时
+max_lifetime = 3600000
 
--- 连接使用超过 1 小时后会被关闭并重建
+-- 连接创建满 1 小时后，连接池不再复用它，不会中断正在进行的操作
 ```
 
 **如何选择**：
-- **防止连接泄漏**：3600 秒（1 小时）
-- **频繁重建**：1800 秒（30 分钟）
-- **长期稳定**：7200 秒（2 小时）
-
-**注意**：应小于 MySQL 的 `wait_timeout`。
+- **防止连接泄漏**：1 小时（3600000 毫秒）
+- **频繁重建**：30 分钟（1800000 毫秒）
+- **长期稳定**：2 小时（7200000 毫秒）
 
 ### 不同负载下的推荐配置
 
@@ -177,8 +178,8 @@ local pool = mysql.open {
 
     max_open_conns = 5,       -- 最多 5 个并发查询
     max_idle_conns = 2,       -- 保持 2 个空闲连接
-    max_idle_time = 300,      -- 5 分钟空闲超时
-    max_lifetime = 1800,      -- 30 分钟最大生命周期
+    max_idle_time = 300000,   -- 5 分钟空闲超时
+    max_lifetime = 1800000,   -- 30 分钟最大生命周期
 }
 ```
 
@@ -199,8 +200,8 @@ local pool = mysql.open {
 
     max_open_conns = 20,      -- 最多 20 个并发查询
     max_idle_conns = 5,       -- 保持 5 个空闲连接
-    max_idle_time = 600,      -- 10 分钟空闲超时
-    max_lifetime = 3600,      -- 1 小时最大生命周期
+    max_idle_time = 600000,   -- 10 分钟空闲超时
+    max_lifetime = 3600000,   -- 1 小时最大生命周期
 }
 ```
 
@@ -221,8 +222,8 @@ local pool = mysql.open {
 
     max_open_conns = 100,     -- 最多 100 个并发查询
     max_idle_conns = 30,      -- 保持 30 个空闲连接
-    max_idle_time = 300,      -- 5 分钟空闲超时（快速释放）
-    max_lifetime = 3600,      -- 1 小时最大生命周期
+    max_idle_time = 300000,   -- 5 分钟空闲超时（快速释放）
+    max_lifetime = 3600000,   -- 1 小时最大生命周期
 }
 ```
 
@@ -268,7 +269,7 @@ local pool = mysql.open {
 local pool = mysql.open {
     max_open_conns = 100,
     max_idle_conns = 20,   -- ✅ 保持合理数量
-    max_idle_time = 300,   -- ✅ 5 分钟超时
+    max_idle_time = 300000, -- ✅ 5 分钟超时
 }
 ```
 
@@ -502,8 +503,8 @@ local pool = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
-    max_lifetime = 600,  -- 连接最多使用 10 分钟
-    max_idle_time = 300, -- 空闲 5 分钟后关闭
+    max_lifetime = 600000,  -- 连接最多使用 10 分钟
+    max_idle_time = 300000, -- 空闲 5 分钟后关闭
 }
 ```
 
@@ -571,8 +572,8 @@ local pool = mysql.open {
     password = "app_password",
 
     -- 小于 MySQL wait_timeout（默认 28800 秒）
-    max_lifetime = 3600,   -- 1 小时
-    max_idle_time = 600,   -- 10 分钟
+    max_lifetime = 3600000, -- 1 小时
+    max_idle_time = 600000, -- 10 分钟
 }
 ```
 

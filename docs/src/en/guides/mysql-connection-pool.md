@@ -81,8 +81,8 @@ local pool = mysql.open {
     -- Connection pool parameters
     max_open_conns = 20,    -- Maximum open connections (0 = unlimited)
     max_idle_conns = 5,     -- Maximum idle connections (0 = unlimited)
-    max_idle_time = 600,    -- Idle connection timeout (seconds, 0 = no timeout)
-    max_lifetime = 3600,    -- Maximum connection lifetime (seconds, 0 = unlimited)
+    max_idle_time = 600000, -- Idle connection timeout (milliseconds, 0 = no timeout)
+    max_lifetime = 3600000, -- Maximum connection lifetime (milliseconds, 0 = unlimited)
     max_packet_size = 64 * 1024 * 1024,  -- Maximum incoming logical packet size in bytes (default 64 MiB)
 }
 ```
@@ -131,37 +131,38 @@ Recommendations:
 
 #### max_idle_time (Idle Timeout)
 
-Maximum time an idle connection stays in the pool.
+Maximum idle time in milliseconds since the connection was returned to the pool. The default of 0 disables this limit.
+The pool checks for expiration before reusing a connection and removes expired idle connections once per second.
 
 ```lua
--- Set to 600 seconds (10 minutes)
-max_idle_time = 600
+-- 10 minutes
+max_idle_time = 600000
 
--- Connections idle for more than 10 minutes will be closed
+-- The pool closes connections idle for at least 10 minutes on its next check
 ```
 
 **How to Choose**:
-- **Frequent access**: 600-1800 seconds (10-30 minutes)
-- **Occasional access**: 60-300 seconds (1-5 minutes)
-- **Need to detect disconnections**: 300 seconds (MySQL `wait_timeout` is typically 28800 seconds)
+- **Frequent access**: 10–30 minutes (600000–1800000 ms)
+- **Occasional access**: 1–5 minutes (60000–300000 ms)
+- **Need to detect disconnections**: 5 minutes (300000 ms)
+
+MySQL specifies `wait_timeout` in seconds. To retire idle connections before the server closes them, choose a positive `max_idle_time` below `wait_timeout * 1000`.
 
 #### max_lifetime (Connection Lifetime)
 
-Maximum lifetime of a connection (regardless of whether it's idle).
+Maximum connection age in milliseconds, measured from creation. The default of 0 disables this limit.
 
 ```lua
--- Set to 3600 seconds (1 hour)
-max_lifetime = 3600
+-- 1 hour
+max_lifetime = 3600000
 
--- Connections used for more than 1 hour will be closed and recreated
+-- After 1 hour the pool stops reusing the connection. Active operations can finish.
 ```
 
 **How to Choose**:
-- **Prevent connection leaks**: 3600 seconds (1 hour)
-- **Frequent recreation**: 1800 seconds (30 minutes)
-- **Long-term stability**: 7200 seconds (2 hours)
-
-**Note**: Should be less than MySQL's `wait_timeout`.
+- **Prevent connection leaks**: 1 hour (3600000 ms)
+- **Frequent recreation**: 30 minutes (1800000 ms)
+- **Long-term stability**: 2 hours (7200000 ms)
 
 ### Recommended Configurations for Different Loads
 
@@ -177,8 +178,8 @@ local pool = mysql.open {
 
     max_open_conns = 5,       -- At most 5 concurrent queries
     max_idle_conns = 2,       -- Keep 2 idle connections
-    max_idle_time = 300,      -- 5 minute idle timeout
-    max_lifetime = 1800,      -- 30 minute maximum lifetime
+    max_idle_time = 300000,   -- 5 minute idle timeout
+    max_lifetime = 1800000,   -- 30 minute maximum lifetime
 }
 ```
 
@@ -199,8 +200,8 @@ local pool = mysql.open {
 
     max_open_conns = 20,      -- At most 20 concurrent queries
     max_idle_conns = 5,       -- Keep 5 idle connections
-    max_idle_time = 600,      -- 10 minute idle timeout
-    max_lifetime = 3600,      -- 1 hour maximum lifetime
+    max_idle_time = 600000,   -- 10 minute idle timeout
+    max_lifetime = 3600000,   -- 1 hour maximum lifetime
 }
 ```
 
@@ -221,8 +222,8 @@ local pool = mysql.open {
 
     max_open_conns = 100,     -- At most 100 concurrent queries
     max_idle_conns = 30,      -- Keep 30 idle connections
-    max_idle_time = 300,      -- 5 minute idle timeout (fast release)
-    max_lifetime = 3600,      -- 1 hour maximum lifetime
+    max_idle_time = 300000,   -- 5 minute idle timeout (fast release)
+    max_lifetime = 3600000,   -- 1 hour maximum lifetime
 }
 ```
 
@@ -268,7 +269,7 @@ local pool = mysql.open {
 local pool = mysql.open {
     max_open_conns = 100,
     max_idle_conns = 20,   -- ✅ Keep reasonable amount
-    max_idle_time = 300,   -- ✅ 5 minute timeout
+    max_idle_time = 300000, -- ✅ 5 minute timeout
 }
 ```
 
@@ -502,8 +503,8 @@ local pool = mysql.open {
     addr = "127.0.0.1:3306",
     user = "app_user",
     password = "app_password",
-    max_lifetime = 600,  -- Connection used at most 10 minutes
-    max_idle_time = 300, -- Close after 5 minutes idle
+    max_lifetime = 600000,  -- Connection used at most 10 minutes
+    max_idle_time = 300000, -- Close after 5 minutes idle
 }
 ```
 
@@ -571,8 +572,8 @@ local pool = mysql.open {
     password = "app_password",
 
     -- Less than MySQL wait_timeout (default 28800 seconds)
-    max_lifetime = 3600,   -- 1 hour
-    max_idle_time = 600,   -- 10 minutes
+    max_lifetime = 3600000, -- 1 hour
+    max_idle_time = 600000, -- 10 minutes
 }
 ```
 
