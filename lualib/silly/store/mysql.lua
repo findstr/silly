@@ -32,11 +32,10 @@ local sha256 = hash.new("sha256")
 local pkey = require "silly.crypto.pkey"
 local xor = require "silly.crypto.utils".xor
 
-local C
 local P
 
-local cmt
-local pmt
+local pool_mt
+local conn_mt
 
 --- @class stmt
 --- @field prepare_id number
@@ -44,7 +43,7 @@ local pmt
 --- @field param_count number
 --- @field field_count number
 
---- @class conn
+--- @class conn #Only the coroutine that got the connection may use or return it.
 --- @field pool pool
 --- @field fd silly.net.tcp.conn?		#TCP connection
 --- @field auth_plugin_name string		#auth plugin name
@@ -61,7 +60,7 @@ local pmt
 --- @field is_broken boolean			#connection is broken
 --- @field is_autocommit boolean		#connection is autocommit
 
---- @class pool
+--- @class pool #Any coroutine can use or close the pool.
 --- @field addr string
 --- @field connect_opts silly.net.tcp.connect.opts?
 --- @field database string
@@ -79,6 +78,16 @@ local pmt
 --- @field waiting_for_conn silly.adt.queue<thread>
 --- @field is_closed boolean
 --- @field timer integer?
+
+--- @class tx #Only the coroutine that called begin() may use or close the transaction.
+--- @field package conn conn?
+--- @field connection_id number			#server connection id
+--- @field server_version string		#server version
+--- @field close fun(self: tx)
+--- @field ping fun(self: tx): ok_packet?, err_packet?
+--- @field query fun(self: tx, sql: string, ...): ok_packet|row[]|nil, err_packet?
+--- @field commit fun(self: tx): ok_packet?, err_packet?
+--- @field rollback fun(self: tx): ok_packet?, err_packet?
 
 --- @class open_opts
 --- @field addr string  #host:port
@@ -906,7 +915,7 @@ local function conn_new(pool)
 		connection_id = 0,
 		auth_plugin_name = "",
 		is_autocommit = true,
-	}, cmt)
+	}, conn_mt)
 	if pool.is_closed then
 		conn_destroy(conn)
 		return nil, {type = "ERR", message = "pool is closed"}
@@ -1007,7 +1016,7 @@ local function pool_open(opts)
 		waiting_for_conn = qnew(),
 		is_closed = false,
 		timer = nil,
-	}, pmt)
+	}, pool_mt)
 	if pool.max_idle_time > 0 or pool.max_lifetime > 0 then
 		pool.timer = time.after(1000, pool_clear, pool)
 	end
@@ -1036,8 +1045,45 @@ local function pool_query(self, sql, ...)
 	return conn_query(conn, sql, ...)
 end
 
+----------export
+
+local function tx_close(self, err)
+	local conn = self.conn
+	if conn then
+		self.conn = nil
+		conn_release(conn, err)
+	end
+end
+
+local function tx_method(fn)
+	return function(self, ...)
+		local conn = self.conn
+		if not conn or not conn.fd then
+			return nil, {type = "ERR", message = "connection is closed"}
+		end
+		if conn.is_broken then
+			return nil, {type = "ERR", message = "connection is broken"}
+		end
+		return fn(conn, ...)
+	end
+end
+
+--- @class tx
+local tx = {
+	close = tx_close,
+	ping = tx_method(conn_ping),
+	query = tx_method(conn_query),
+	commit = tx_method(conn_commit),
+	rollback = tx_method(conn_rollback),
+}
+
+local tx_mt = {
+	__index = tx,
+	__close = tx_close,
+}
+
 --- @param self pool
---- @return conn? conn, err_packet? error
+--- @return tx? conn, err_packet? error
 local function pool_begin(self)
 	local conn, err = conn_new(self)
 	if not conn then
@@ -1049,22 +1095,14 @@ local function pool_begin(self)
 		return nil, err
 	end
 	conn.is_autocommit = false
-	return conn, nil
+	return setmetatable({
+		conn = conn,
+		connection_id = conn.connection_id,
+		server_version = conn.server_version,
+	}, tx_mt), nil
 end
 
-----------export
-
---- @class conn
-C = {
-	close = conn_release,
-	ping = conn_ping,
-	query = conn_query,
-	commit = conn_commit,
-	rollback = conn_rollback,
-}
-
-cmt = {
-	__index = C,
+conn_mt = {
 	__close = conn_release,
 	__gc = function(conn)
 		local fd = conn.fd
@@ -1087,7 +1125,7 @@ P = {
 	begin = pool_begin,
 }
 
-pmt = {
+pool_mt = {
 	__index = P,
 	__gc = P.close,
 }
