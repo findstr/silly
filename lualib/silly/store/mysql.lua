@@ -45,7 +45,7 @@ local conn_mt
 
 --- @class conn #Only the coroutine that got the connection may use or return it.
 --- @field pool pool
---- @field fd silly.net.tcp.conn?		#TCP connection
+--- @field sock silly.net.tcp.conn?		#TCP connection
 --- @field auth_plugin_name string		#auth plugin name
 --- @field connection_id number			#connection id
 --- @field packet_no number			#packet number
@@ -299,11 +299,11 @@ end
 --- @param conn conn
 --- @return string?, string? error
 local function read_packet(conn)
-	local fd = conn.fd
+	local sock = conn.sock
 	local remaining = conn.pool.max_packet_size
 	local chunks
 	while true do
-		local data, err = fd:read(4)
+		local data, err = sock:read(4)
 		if not data then
 			conn.is_broken = true
 			return nil, "Failed to receive packet header: " .. err
@@ -320,7 +320,7 @@ local function read_packet(conn)
 		end
 		remaining = remaining - len
 		if len > 0 then
-			data, err = fd:read(len)
+			data, err = sock:read(len)
 			if not data then
 				conn.is_broken = true
 				return nil, "Failed to read packet content: " .. err
@@ -542,7 +542,7 @@ end
 --- @param conn conn
 --- @return boolean, err_packet|nil
 local function conn_login(conn)
-	local fd = conn.fd
+	local sock = conn.sock
 	local packet, err = read_packet(conn)
 	if not packet then
 		return false, {type = "ERR", message = err}
@@ -561,7 +561,7 @@ local function conn_login(conn)
 	local can_switch = true
 	while true do
 		if response then
-			local ok, err = fd:write(compose_packet(conn, response))
+			local ok, err = sock:write(compose_packet(conn, response))
 			if not ok then
 				return false, {
 					type = "ERR",
@@ -644,7 +644,7 @@ end
 local function prepare(conn, sql)
 	local ok, data, err
 	conn.packet_no = -1
-	ok, err = conn.fd:write(compose_packet(conn, COM_STMT_PREPARE .. sql))
+	ok, err = conn.sock:write(compose_packet(conn, COM_STMT_PREPARE .. sql))
 	if not ok then
 		return nil, protocol_error(conn, "failed to write prepare packet: " .. err)
 	end
@@ -696,7 +696,7 @@ local function command(packet, ends_transaction)
 			return nil, {type = "ERR", message = "not in transaction"}
 		end
 		conn.packet_no = 0
-		local ok, err = conn.fd:write(packet)
+		local ok, err = conn.sock:write(packet)
 		if not ok then
 			return nil, protocol_error(conn, "failed to write packet: " .. err)
 		end
@@ -738,7 +738,7 @@ local function conn_query(conn, sql, ...)
 	conn.packet_no = -1
 	local stmt_packet = compose_stmt_execute(stmt.prepare_id, stmt.param_count, CURSOR_TYPE_NO_CURSOR, ...)
 	local querypacket = compose_packet(conn, stmt_packet)
-	local ok, werr = conn.fd:write(querypacket)
+	local ok, werr = conn.sock:write(querypacket)
 	if not ok then
 		return nil, protocol_error(conn, "failed to write execute packet: " .. werr)
 	end
@@ -813,23 +813,23 @@ local function wake_waiter(pool)
 end
 
 local function conn_destroy(conn)
-	local fd = conn.fd
-	if not fd then
+	local sock = conn.sock
+	if not sock then
 		return
 	end
 	local pool = conn.pool
-	conn.fd = nil
+	conn.sock = nil
 	pool.open_count = pool.open_count - 1
-	if not conn.is_broken and fd:isalive() then
-		fd:write(quit_packet)
+	if not conn.is_broken and sock:isalive() then
+		sock:write(quit_packet)
 	end
-	fd:close()
+	sock:close()
 	wake_waiter(pool)
 end
 
 --- @param conn conn
 local function conn_release(conn, err)
-	if not conn.fd then
+	if not conn.sock then
 		return
 	end
 	local in_tx = not conn.is_autocommit
@@ -871,8 +871,8 @@ local function conn_new(pool)
 		local conns_idle = pool.conns_idle
 		while #conns_idle > 0 do
 			local conn = tremove(conns_idle)
-			local fd = not conn.is_broken and conn.fd
-			if fd and fd:isalive() then
+			local sock = not conn.is_broken and conn.sock
+			if sock and sock:isalive() then
 				local expired = lifetime > 0 and now - conn.created_at >= lifetime or
 					idle_time > 0 and now - conn.returned_at >= idle_time
 				if not expired then
@@ -890,8 +890,8 @@ local function conn_new(pool)
 	end
 	now = now or timenow()
 	pool.open_count = pool.open_count + 1
-	local fd, err = tcp.connect(pool.addr, pool.connect_opts)
-	if not fd then
+	local sock, err = tcp.connect(pool.addr, pool.connect_opts)
+	if not sock then
 		pool.open_count = pool.open_count - 1
 		wake_waiter(pool)
 		return nil, {
@@ -901,7 +901,7 @@ local function conn_new(pool)
 	end
 	local conn = setmetatable({
 		pool = pool,
-		fd = fd,
+		sock = sock,
 		packet_no = -1,
 		server_capabilities = 0,
 		server_collation = 0,
@@ -1058,7 +1058,7 @@ end
 local function tx_method(fn)
 	return function(self, ...)
 		local conn = self.conn
-		if not conn or not conn.fd then
+		if not conn or not conn.sock then
 			return nil, {type = "ERR", message = "connection is closed"}
 		end
 		if conn.is_broken then
@@ -1105,11 +1105,11 @@ end
 conn_mt = {
 	__close = conn_release,
 	__gc = function(conn)
-		local fd = conn.fd
-		if not fd then
+		local sock = conn.sock
+		if not sock then
 			return
 		end
-		logger.error("[silly.store.mysql] connection leaked", fd)
+		logger.error("[silly.store.mysql] connection leaked", sock)
 		conn_destroy(conn)
 	end,
 }
