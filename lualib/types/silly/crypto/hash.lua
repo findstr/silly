@@ -22,6 +22,8 @@ function CTX:digest(data) end
 ---@class silly.crypto.hash
 local M = {}
 
+M.digest = CTX.digest
+
 ---Create a new hash context
 ---@param algorithm string hash algorithm (e.g., "sha256", "md5", "sha1")
 ---@return silly.crypto.hash.CTX

@@ -34,81 +34,54 @@ local sha1 = hash.new("sha1")
 local sha256 = hash.new("sha256")
 local xor = require "silly.crypto.utils".xor
 
---- @class stmt
---- @field prepare_id integer
---- @field param_count integer
---- @field sql string
---- @field session session? #only for uncached statements
+---@class silly.store.mysql.stmt
+---@field prepare_id integer
+---@field param_count integer
+---@field sql string
+---@field session silly.store.mysql.session? # Only for uncached statements.
 
---- @class session #Only one coroutine may use a session at a time.
---- @field db db
---- @field sock silly.net.tcp.conn?		#TCP connection
---- @field auth_plugin_name string		#auth plugin name
---- @field connection_id number			#connection id
---- @field packet_no number			#packet number
---- @field created_at number			#connection created time
---- @field returned_at number			#last return time when idle timeout is enabled
---- @field protocol_version number		#protocol version
---- @field server_version string		#server version
---- @field server_capabilities number		#server capabilities
---- @field server_collation number		#server collation
---- @field server_status number			#server status
---- @field stmt_cache table<string, stmt>	#statement cache
---- @field stmt_lru silly.adt.list?		#least recently used first
---- @field is_broken boolean			#connection is broken
---- @field in_transaction boolean		#transaction started with begin()
+---@class silly.store.mysql.session # Only one coroutine may use a session at a time.
+---@field db silly.store.mysql.db
+---@field sock silly.net.tcp.conn?
+---@field auth_plugin_name string
+---@field connection_id integer
+---@field packet_no integer
+---@field created_at integer # Connection start time in milliseconds.
+---@field returned_at integer # Last return time when the idle timeout is enabled.
+---@field protocol_version integer
+---@field server_version string
+---@field server_capabilities integer
+---@field server_collation integer
+---@field server_status integer
+---@field stmt_cache table<string, silly.store.mysql.stmt>
+---@field stmt_lru silly.adt.list? # Least recently used first.
+---@field is_broken boolean
+---@field in_transaction boolean # Transaction started with begin().
 
---- @class open_opts
---- @field addr string  #host:port
---- @field connect_timeout integer? #TCP connection timeout in milliseconds
---- @field user string
---- @field password string
---- @field max_open_conns number? #default 0
---- @field max_idle_conns number? #default 0
---- @field max_idle_time integer? #milliseconds, default 0 (unlimited)
---- @field max_lifetime integer? #milliseconds, default 0 (unlimited)
---- @field database string? #default ""
---- @field charset string? #default _default
---- @field max_packet_size integer? #maximum incoming logical packet in bytes, default 64 MiB
---- @field max_stmts integer? #per session, default 128, 0 disables caching
---- @field compact_arrays boolean? #default false
+-- A plugin produces a response and can install a handler for the next
+-- AuthMoreData packet. Each handler is consumed once. A nil response
+-- waits for the next packet, while "" sends an empty packet.
+---@class silly.store.mysql.auth
+---@field plugin string
+---@field password string
+---@field scramble string
+---@field more? fun(auth: silly.store.mysql.auth, data: string): string?, string?
 
---- @class eof_packet {
----	@field type string
----	@field warning_count number
----	@field status_flags number
---- }
+---@class silly.store.mysql.open.opts
+---@field addr string # host:port
+---@field connect_timeout integer? # TCP connection timeout in milliseconds.
+---@field user string
+---@field password string
+---@field max_open_conns integer? # Default 0 (unlimited).
+---@field max_idle_conns integer? # Default 0 (no idle connections).
+---@field max_idle_time integer? # Milliseconds, default 0 (unlimited).
+---@field max_lifetime integer? # Milliseconds, default 0 (unlimited).
+---@field database string? # Default "".
+---@field charset string? # Default "_default".
+---@field max_packet_size integer? # Maximum incoming logical packet in bytes, default 64 MiB.
+---@field max_stmts integer? # Per session, default 128. Set to 0 to disable caching.
 
---- @class err_packet {
----	@field type string
----	@field errno number?		#int<2>
----	@field sqlstate string?
----	@field message string
---- }
-
---- @class local_infile_packet {
----	@field type string
----	@field filename string
---- }
-
---- @class ok_packet {
----	@field type string
----	@field affected_rows number
----	@field last_insert_id number
----	@field server_status number
----	@field warning_count number
----	@field message string?
---- }
-
---- @class column_def {
----     @field [1] string  # name
----     @field [2] integer # field type
----     @field [3] integer # field flags
---- }
-
---- @class row {
----	@field [string] string|number
---- }
+---@alias silly.store.mysql.result silly.store.mysql.packet.ok|silly.store.mysql.row[]
 
 -- constants
 local COM_QUIT<const> = "\x01"
@@ -209,19 +182,12 @@ local begin_packet = strpack("<I3Bc6", 6, 0, COM_BEGIN)
 local commit_packet = strpack("<I3Bc7", 7, 0, COM_COMMIT)
 local rollback_packet = strpack("<I3Bc9", 9, 0, COM_ROLLBACK)
 
---- @overload fun(data:string, pos:integer?): integer?, integer?, string?
 local parse_lenenc = c.parse_lenenc
---- @overload fun(packet:string): ok_packet?, string?
 local parse_ok_packet = c.parse_ok_packet
---- @overload fun(packet:string): eof_packet?, string?
 local parse_eof_packet = c.parse_eof_packet
---- @overload fun(packet:string): err_packet?, string?
 local parse_err_packet = c.parse_err_packet
---- @overload fun(packet:string): column_def?, string?
 local parse_column_def = c.parse_column_def
---- @overload fun(data:string, cols:column_def[]): row?, string?
 local parse_row_data_binary = c.parse_row_data_binary
---- @overload fun(prepare_id: number, param_count: number, cursor_type: number, params...): string
 local compose_stmt_execute = c.compose_stmt_execute
 
 local function protocol_error(session, message)
@@ -242,9 +208,9 @@ local function parse_ok(session, data)
 	return pkt, nil
 end
 
---- @param session session
---- @param req string
---- @return string|string[]
+---@param session silly.store.mysql.session
+---@param req string
+---@return string|string[]
 local function compose_packet(session, req)
 	local packet_no = (session.packet_no + 1) % 256
 	local size = #req
@@ -266,9 +232,10 @@ local function compose_packet(session, req)
 	return chunks
 end
 
---- @param session session
---- @return string?, string? error
+---@param session silly.store.mysql.session
+---@return string?, string? error
 local function read_packet(session)
+	---@type silly.net.tcp.conn
 	local sock = session.sock
 	local remaining = session.db.max_packet_size
 	local chunks
@@ -312,16 +279,7 @@ local function read_packet(session)
 	end
 end
 
--- A plugin produces a response and can install a handler for the next
--- AuthMoreData packet. Each handler is consumed once. A nil response
--- waits for the next packet, while "" sends an empty packet.
---- @class mysql_auth
---- @field plugin string
---- @field password string
---- @field scramble string
---- @field more? fun(auth: mysql_auth, data: string): string?, string?
-
---- @param auth mysql_auth
+---@param auth silly.store.mysql.auth
 local function mysql_native_password(auth)
 	local password = auth.password
 	if password == "" then
@@ -334,8 +292,8 @@ local function mysql_native_password(auth)
 	return xor(stage3, stage1)
 end
 
---- @param auth mysql_auth
---- @param data string
+---@param auth silly.store.mysql.auth
+---@param data string
 local function encrypt_password(auth, data)
 	-- sha256_password also accepts a bare PEM key without the AuthMoreData tag.
 	if strbyte(data) == AUTH_MORE then
@@ -357,7 +315,7 @@ local function encrypt_password(auth, data)
 	return encrypted
 end
 
---- @param auth mysql_auth
+---@param auth silly.store.mysql.auth
 local function sha256_password(auth)
 	if auth.password == "" then
 		return "\0"
@@ -366,8 +324,8 @@ local function sha256_password(auth)
 	return "\x01" -- Request the server's public key.
 end
 
---- @param auth mysql_auth
---- @param data string
+---@param auth silly.store.mysql.auth
+---@param data string
 local function caching_sha2_more(auth, data)
 	if data == CACHE_SHA2_FAST_AUTH_SUCCESS then
 		-- Fast authentication still ends with a separate OK or ERR.
@@ -380,7 +338,7 @@ local function caching_sha2_more(auth, data)
 	return nil, "unexpected caching_sha2_password data"
 end
 
---- @param auth mysql_auth
+---@param auth silly.store.mysql.auth
 local function caching_sha2_password(auth)
 	auth.more = caching_sha2_more
 	local password = auth.password
@@ -419,8 +377,8 @@ local auth_plugins = {
 	caching_sha2_password = password_plugin(caching_sha2_password),
 }
 
---- @param auth mysql_auth
---- @param switch? string
+---@param auth silly.store.mysql.auth
+---@param switch? string
 local function start_auth(auth, switch)
 	local data
 	if switch then
@@ -438,9 +396,9 @@ end
 
 local handshake_fmt<const> = "<zI4c8I1I2I1I2I2I1" .. strrep("x", 10) -- reserved bytes
 
---- @param session session
---- @param packet string
---- @return mysql_auth?, err_packet?
+---@param session silly.store.mysql.session
+---@param packet string
+---@return silly.store.mysql.auth?, silly.store.mysql.packet.err?
 local function parse_handshake(session, packet)
 	local protocol_ver = strbyte(packet)
 	if protocol_ver == ERR then
@@ -509,9 +467,10 @@ local function compose_handshake(session, plugin, token)
 		db.user, token, db.database, plugin)
 end
 
---- @param session session
---- @return boolean, err_packet|nil
+---@param session silly.store.mysql.session
+---@return boolean, silly.store.mysql.packet.err?
 local function session_login(session)
+	---@type silly.net.tcp.conn
 	local sock = session.sock
 	local packet, err = read_packet(session)
 	if not packet then
@@ -562,6 +521,7 @@ local function session_login(session)
 		elseif auth.more then
 			local more = auth.more
 			auth.more = nil
+			---@cast more -nil
 			response, err = more(auth, packet)
 		else
 			return false, protocol_error(session, "unexpected authentication packet")
@@ -573,10 +533,10 @@ local function session_login(session)
 	end
 end
 
---- @param session session
---- @param count integer
---- @param cols? column_def[] Omit to discard the parsed definitions.
---- @return boolean, err_packet? error
+---@param session silly.store.mysql.session
+---@param count integer
+---@param cols? silly.store.mysql.column_def[] Omit to discard the parsed definitions.
+---@return boolean, silly.store.mysql.packet.err? error
 local function recv_col_def_packet(session, count, cols)
 	for i = 1, count do
 		local data, err = read_packet(session)
@@ -608,9 +568,9 @@ local function recv_col_def_packet(session, count, cols)
 	return true, nil
 end
 
---- @param session session
---- @param sql string
---- @return stmt? stmt, err_packet? error
+---@param session silly.store.mysql.session
+---@param sql string
+---@return silly.store.mysql.stmt? stmt, silly.store.mysql.packet.err? error
 local function prepare(session, sql)
 	local ok, data, err
 	session.packet_no = -1
@@ -716,10 +676,10 @@ local session_begin = command(begin_packet, true)
 local session_commit = command(commit_packet, false)
 local session_rollback = command(rollback_packet, false)
 
---- @param session session
---- @param stmt stmt
---- @vararg any
---- @return ok_packet|row[]|nil result, err_packet? error
+---@param session silly.store.mysql.session
+---@param stmt silly.store.mysql.stmt
+---@param ... silly.store.mysql.param
+---@return silly.store.mysql.result? result, silly.store.mysql.packet.err? error
 local function execute(session, stmt, ...)
 	session.packet_no = -1
 	local stmt_packet = compose_stmt_execute(stmt.prepare_id, stmt.param_count, CURSOR_TYPE_NO_CURSOR, ...)
@@ -791,10 +751,10 @@ local function execute(session, stmt, ...)
 	end
 end
 
---- @param session session
---- @param sql string
---- @vararg any
---- @return ok_packet|row[]|nil result, err_packet? error
+---@param session silly.store.mysql.session
+---@param sql string
+---@param ... silly.store.mysql.param
+---@return silly.store.mysql.result? result, silly.store.mysql.packet.err? error
 local function session_query(session, sql, ...)
 	local lru = session.stmt_lru
 	local cache = session.stmt_cache
@@ -851,7 +811,7 @@ local function session_destroy(session)
 	wake_waiter(db)
 end
 
---- @param session session
+---@param session silly.store.mysql.session
 local function session_release(session, err)
 	if not session.sock then
 		return
@@ -893,8 +853,8 @@ local session_mt = {
 	end,
 }
 
---- @param db db
---- @return session? session, err_packet? error
+---@param db silly.store.mysql.db
+---@return silly.store.mysql.session? session, silly.store.mysql.packet.err? error
 local function session_acquire(db)
 	local now
 	while true do
@@ -998,16 +958,16 @@ local function conn_method(fn)
 	end
 end
 
---- @class conn #Only the coroutine that acquired this connection may use or close it.
---- @field package session session?
---- @field connection_id number			#server connection id
---- @field server_version string		#server version
---- @field close fun(self: conn)
---- @field ping fun(self: conn): ok_packet?, err_packet?
---- @field query fun(self: conn, sql: string, ...): ok_packet|row[]|nil, err_packet?
---- @field begin fun(self: conn): ok_packet?, err_packet?
---- @field commit fun(self: conn): ok_packet?, err_packet?
---- @field rollback fun(self: conn): ok_packet?, err_packet?
+---@class silly.store.mysql.conn # Only the coroutine that acquired the connection may use or close it.
+---@field package session silly.store.mysql.session?
+---@field connection_id integer # Server connection ID.
+---@field server_version string
+---@field close fun(self: self)
+---@field ping fun(self: self): silly.store.mysql.packet.ok?, silly.store.mysql.packet.err?
+---@field query fun(self: self, sql: string, ...: silly.store.mysql.param): silly.store.mysql.result?, silly.store.mysql.packet.err?
+---@field begin fun(self: self): silly.store.mysql.packet.ok?, silly.store.mysql.packet.err?
+---@field commit fun(self: self): silly.store.mysql.packet.ok?, silly.store.mysql.packet.err?
+---@field rollback fun(self: self): silly.store.mysql.packet.ok?, silly.store.mysql.packet.err?
 local conn = {
 	close = conn_close,
 	ping = conn_method(session_ping),
@@ -1023,7 +983,7 @@ local conn_mt = {
 }
 
 -------------------------------database---------------------------
---- @param db db
+---@param db silly.store.mysql.db
 local function clear_idle(db)
 	db.timer = nil
 	local now = timenow()
@@ -1047,25 +1007,25 @@ local function clear_idle(db)
 	db.timer = time.after(1000, clear_idle, db)
 end
 
---- @class db #Any coroutine can use or close the database.
---- @field addr string
---- @field connect_opts silly.net.tcp.connect.opts?
---- @field database string
---- @field user string
---- @field password string
---- @field charset string
---- @field max_packet_size integer
---- @field max_stmts integer
---- @field max_open_conns number
---- @field max_idle_conns number
---- @field max_idle_time integer #milliseconds
---- @field max_lifetime integer #milliseconds
---- @field idle_sessions session[]
---- @field connecting table<session, boolean> #sessions waiting for MySQL authentication
---- @field open_count number
---- @field waiting_for_conn silly.adt.queue<thread>
---- @field is_closed boolean
---- @field timer integer?
+---@class silly.store.mysql.db # Any coroutine can use or close the database.
+---@field addr string
+---@field connect_opts silly.net.tcp.connect.opts?
+---@field database string
+---@field user string
+---@field password string
+---@field charset string
+---@field max_packet_size integer
+---@field max_stmts integer
+---@field max_open_conns integer
+---@field max_idle_conns integer
+---@field max_idle_time integer # Milliseconds.
+---@field max_lifetime integer # Milliseconds.
+---@field idle_sessions silly.store.mysql.session[]
+---@field connecting table<silly.store.mysql.session, boolean> # Sessions waiting for authentication.
+---@field open_count integer
+---@field waiting_for_conn silly.adt.queue<thread>
+---@field is_closed boolean
+---@field timer integer?
 local db = {}
 
 function db:close()
@@ -1098,7 +1058,7 @@ function db:close()
 	end
 end
 
---- @return ok_packet? result, err_packet? error
+---@return silly.store.mysql.packet.ok? result, silly.store.mysql.packet.err? error
 function db:ping()
 	local session<close>, err = session_acquire(self)
 	if not session then
@@ -1107,9 +1067,9 @@ function db:ping()
 	return session_ping(session)
 end
 
---- @param sql string
---- @vararg any
---- @return ok_packet|row[]|nil result, err_packet? error
+---@param sql string
+---@param ... silly.store.mysql.param
+---@return silly.store.mysql.result? result, silly.store.mysql.packet.err? error
 function db:query(sql, ...)
 	local session<close>, err = session_acquire(self)
 	if not session then
@@ -1118,7 +1078,7 @@ function db:query(sql, ...)
 	return session_query(session, sql, ...)
 end
 
---- @return conn? conn, err_packet? error
+---@return silly.store.mysql.conn? conn, silly.store.mysql.packet.err? error
 function db:acquire()
 	local session, err = session_acquire(self)
 	if not session then
@@ -1136,12 +1096,13 @@ local db_mt = {
 	__gc = db.close,
 }
 
+---@class silly.store.mysql
 local mysql = {
 	_VERSION = "0.14",
 }
 
---- @param opts open_opts
---- @return db
+---@param opts silly.store.mysql.open.opts
+---@return silly.store.mysql.db
 function mysql.open(opts)
 	local timeout = opts.connect_timeout
 	local max_stmts = opts.max_stmts

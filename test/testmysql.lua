@@ -64,14 +64,14 @@ testaux.case("Test 2: Parse OK packet with basic fields", function()
 	local message = string.char(
 		0x05           	-- message length (5)
 	) .. 'hello'         	-- message
-	local t = mysqlc.parse_ok_packet(data_without_message)
+	local t = assert(mysqlc.parse_ok_packet(data_without_message))
 	testaux.asserteq(t.affected_rows, 3, "Test 2.1: OK packet affected_rows")
 	testaux.asserteq(t.last_insert_id, 5, "Test 2.2: OK packet last_insert_id")
 	testaux.asserteq(t.server_status, 0x0102, "Test 2.3: OK packet server_status")
 	testaux.asserteq(t.warning_count, 0x0304, "Test 2.4: OK packet warning_count")
 	testaux.asserteq(t.message, nil, "Test 2.5: OK packet message")
 
-	local t = mysqlc.parse_ok_packet(data_without_message .. message)
+	local t = assert(mysqlc.parse_ok_packet(data_without_message .. message))
 	testaux.asserteq(t.affected_rows, 3, "Test 2.6: OK packet affected_rows")
 	testaux.asserteq(t.last_insert_id, 5, "Test 2.7: OK packet last_insert_id")
 	testaux.asserteq(t.server_status, 0x0102, "Test 2.8: OK packet server_status")
@@ -86,7 +86,7 @@ testaux.case("Test 3: Parse EOF packet with status flags", function()
 		0x02, 0x01,     -- warning_count (0x0102) little endian
 		0x04, 0x03      -- status_flags (0x0304) little endian
 	)
-	local t = mysqlc.parse_eof_packet(data)
+	local t = assert(mysqlc.parse_eof_packet(data))
 	testaux.asserteq(t.warning_count, 0x0102, "Test 3.1: EOF packet warning_count")
 	testaux.asserteq(t.status_flags, 0x0304, "Test 3.2: EOF packet status_flags")
 end)
@@ -100,7 +100,7 @@ testaux.case("Test 4: Parse standard error packet with SQLSTATE", function()
 		0x48,0x59,0x30,0x30,0x30, -- SQLSTATE 'HY000'
 		0x64,0x75,0x70,0x6C,0x69,0x63,0x61,0x74,0x65 -- message "duplicate"
 	)
-	local t = mysqlc.parse_err_packet(data)
+	local t = assert(mysqlc.parse_err_packet(data))
 	testaux.asserteq(t.errno, 0x1027, "Test 4.1: ERR packet error code")
 	testaux.asserteq(t.sqlstate, "HY000", "Test 4.2: ERR packet SQLSTATE")
 	testaux.asserteq(t.message, "duplicate", "Test 4.3: ERR packet message")
@@ -150,7 +150,7 @@ testaux.case("Test 5: Column definition parsing (lparse_column_def)", function()
 	}
 
 	for i, tc in ipairs(test_cases) do
-		local col = mysqlc.parse_column_def(tc.input)
+		local col = assert(mysqlc.parse_column_def(tc.input))
 		testaux.asserteq(col[1], tc.expected.name, "Test 5."..i..": column name")
 		testaux.asserteq(col[2], tc.expected.type, "Test 5."..i..": field type")
 		testaux.asserteq(col[3], tc.expected.flags, "Test 5."..i..": field flags")
@@ -946,6 +946,7 @@ testaux.case("Test 24: test caching_sha2_password authentication (MySQL 8.0+)", 
 		-- Test query with sha2 user
 		local query_res, query_err = db2:query("SELECT CURRENT_USER() AS user, 1+1 AS result")
 		testaux.assertneq(query_res, nil, "Test 24.3: Should execute query with sha2 user")
+		---@cast query_res -nil
 		testaux.asserteq(query_res[1].result, 2, "Test 24.4: Should return correct result")
 
 		db2:close()
@@ -1102,7 +1103,7 @@ testaux.case("Test 29: test connection object methods directly", function()
 	-- Test conn:ping()
 	local res, err = conn:ping()
 	testaux.assertneq(res, nil, "Test 29.2: Should ping via connection object")
-
+	---@cast res -nil
 	testaux.asserteq(res.server_status & 1, 0, "Test 29.2a: Acquire without a transaction")
 	assert(conn:begin())
 	-- Test conn:query()
@@ -2227,7 +2228,7 @@ hQIDAQAB
 		local err = mysqlc.parse_err_packet(packet)
 		testaux.asserteq(err, {type = "ERR", errno = 1040, message = "Too many connections"},
 			"Test 56.1: Error without SQLSTATE preserves the first character")
-		local empty = mysqlc.parse_err_packet("\xff" .. string.pack("<I2", 1040))
+		local empty = assert(mysqlc.parse_err_packet("\xff" .. string.pack("<I2", 1040)))
 		testaux.asserteq(empty.message, "", "Test 56.2: Empty error message is valid")
 		withpeer(33180, nil, function(sock)
 			sendmessage(sock, packet, 0)
@@ -2321,10 +2322,10 @@ hQIDAQAB
 		assert_parse_error(res, err, "read_lenenc is null", "Test 59.4: Non-NULL binary string cannot use NULL length")
 		res, err = mysqlc.parse_row_data_binary("\0\0\5ab", {{"value", 253, 0}})
 		assert_parse_error(res, err, "lenenc_string pos out of range", "Test 59.5: Truncated string value is rejected")
-		res, err = mysqlc.parse_err_packet("\xff\x28\4#HY")
-		assert_parse_error(res, err, "sqlstate pos out of range", "Test 59.6: Truncated SQLSTATE is rejected")
-		res, err = mysqlc.parse_ok_packet(OK_PACKET .. "\5ab")
-		assert_parse_error(res, err, "lenenc_string", "Test 59.7: Truncated OK info is rejected")
+		local err_packet, err = mysqlc.parse_err_packet("\xff\x28\4#HY")
+		assert_parse_error(err_packet, err, "sqlstate pos out of range", "Test 59.6: Truncated SQLSTATE is rejected")
+		local ok_packet, err = mysqlc.parse_ok_packet(OK_PACKET .. "\5ab")
+		assert_parse_error(ok_packet, err, "lenenc_string", "Test 59.7: Truncated OK info is rejected")
 		res, err = mysqlc.parse_row_data_binary("\0", {{"value", 3, 0}})
 		assert_parse_error(res, err, "NULL bitmap", "Test 59.8: Row header cannot replace the NULL bitmap")
 		res, err = mysqlc.parse_row_data_binary("\0\0", {{"value", 1, 0}})
@@ -2762,7 +2763,7 @@ hQIDAQAB
 				assert(conn:begin())
 				error("abort transaction")
 			end)
-			assert(not ok and err:find("abort transaction", 1, true), err)
+			assert(not ok and type(err) == "string" and err:find("abort transaction", 1, true), err)
 			testaux.asserteq(db.open_count, 0, "Test 73.1: Release the slot during unwinding")
 			local peer = testaux.await(closed, "transaction socket closed")
 			assert(not peer[1] and peer[2] == errno.EOF, "no command during error cleanup")
