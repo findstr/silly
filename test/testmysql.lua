@@ -1712,7 +1712,7 @@ hQIDAQAB
 			end
 		end, function(pool)
 			assert(pool:ping())
-			local idle = pool.conns_idle[1].fd
+			local idle = pool.conns_idle[1].sock
 			release:push(true)
 			local data, err = idle:read(1, 3000)
 			assert(not data and err == errno.EOF, "idle socket received server EOF")
@@ -1738,10 +1738,10 @@ hQIDAQAB
 		local pool = openpool {max_open_conns = 0, max_lifetime = 60000}
 		assert(pool:ping())
 		local old = pool.conns_idle[1]
-		local sock = old.fd
+		local sock = old.sock
 		old.created_at = old.created_at - 60000
 		assert(pool:ping())
-		testaux.assertneq(pool.conns_idle[1].fd, sock, "Test 45.2: Lifetime is independent of return time")
+		testaux.assertneq(pool.conns_idle[1].sock, sock, "Test 45.2: Lifetime is independent of return time")
 		testaux.asserteq(pool.open_count, 1, "Test 45.3: Replacing expired connection preserves count")
 		pool:close()
 	end)
@@ -1788,7 +1788,7 @@ hQIDAQAB
 		local done = forkresult(function()
 			return pool:ping()
 		end)
-		tx.conn.fd:close()
+		tx.conn.sock:close()
 		local ok = tx:ping()
 		assert(not ok)
 		tx:close()
