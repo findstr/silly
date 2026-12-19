@@ -45,6 +45,15 @@ Appends `v` at the tail.
 
 Prepends `v` at the head. Same constraints as `pushback`.
 
+### list:moveback(v)
+
+Moves `v` to the tail in O(1) and preserves the order of the other values. If `v` is already at the tail, the list stays unchanged.
+Returns no values on success, or `nil, "Removed"` if `v` is absent.
+
+### list:movefront(v)
+
+Moves `v` to the head in O(1). If `v` is already at the head, the list stays unchanged. The return values match `moveback`.
+
 ### list:popfront()
 
 Removes and returns the head element, or `nil` if the list is empty.
@@ -55,7 +64,7 @@ Removes and returns the tail element, or `nil` if the list is empty.
 
 ### list:remove(v)
 
-Removes `v` from the list in O(1). Returns `nil, "removed"` if `v` is not present.
+Removes `v` from the list in O(1). Returns `nil, "Removed"` if `v` is not present.
 
 ### list:front()
 
@@ -91,16 +100,20 @@ local function new_lru(capacity)
 
     function self:get(k)
         local v = self.values[k]
-        if v == nil then return nil end
-        self.keys:remove(k)
-        self.keys:pushback(k)  -- mark most-recently-used
+        if v == nil then
+            return nil
+        end
+        self.keys:moveback(k)
         return v
     end
 
     function self:set(k, v)
         if self.values[k] ~= nil then
-            self.keys:remove(k)
-        elseif self.keys:size() >= self.capacity then
+            self.keys:moveback(k)
+            self.values[k] = v
+            return
+        end
+        if self.keys:size() >= self.capacity then
             local oldest = self.keys:popfront()
             self.values[oldest] = nil
         end
@@ -112,7 +125,9 @@ local function new_lru(capacity)
 end
 
 local cache = new_lru(3)
-cache:set("a", 1); cache:set("b", 2); cache:set("c", 3)
+cache:set("a", 1)
+cache:set("b", 2)
+cache:set("c", 3)
 cache:get("a")                 -- touches "a"
 cache:set("d", 4)              -- evicts "b" (least recently used)
 ```

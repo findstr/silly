@@ -5,6 +5,7 @@
 - Optional HTTP/2 client PING keepalive for HTTP and gRPC.
 - `headeronly` on HTTP/2 client streams identifies responses completed by their initial headers.
 - `adt.queue:remove(value)`.
+- `adt.list:movefront(value)` and `adt.list:moveback(value)`.
 - Optional decoded field-list limit in `http2.hpack.unpack()`.
 - `net.http.url` module with URL parsing (`parse`), resolution (`resolve`), reconstruction (`build`), query escaping/unescaping (`queryescape`, `queryunescape`), and path escaping/unescaping (`pathescape`, `pathunescape`).
 - HTTP client redirect support (301/302/303/307/308) with loop detection and max redirect limit.
@@ -30,6 +31,7 @@
 - `cluster.call`/`send` and the `serve` `call` callback now operate on a raw `data` string — the `marshal`/`unmarshal` config options and the integer `cmd` argument are removed; serialization and dispatch are left to the business layer. Cluster sessions are now 64-bit; request and response wire headers use `[session(8)][traceid(8)]` and `[session(8)]` respectively. This is a breaking wire-protocol change requiring all peers to upgrade together.
 
 ### Fixed
+- `adt.list` handles `false` values when linking, removing and iterating over elements.
 - Socket: preserve zombie send errors, report peer resets on Windows, and release queued send buffers at runtime exit.
 - Worker: fix error lookup and callback reset from nested Lua calls.
 - TLS: fix stalled reads, write failures during renegotiation, buffered data loss after errors, and connection setup leaks.
