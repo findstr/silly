@@ -184,6 +184,7 @@ Executes SQL query (asynchronous).
   - Automatically uses prepared statements
   - Parameter types are automatically converted
   - nil parameter represents SQL NULL
+  - The driver reads all result sets from a stored procedure and returns their rows in order in one array.
 - **Example**:
 
 ```lua validate

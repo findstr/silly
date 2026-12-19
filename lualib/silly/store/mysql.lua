@@ -1,5 +1,6 @@
 -- protocol detail: https://mariadb.com/kb/en/clientserver-protocol/
 
+local silly = require "silly"
 local task = require "silly.task"
 local time = require "silly.time"
 local hash = require "silly.crypto.hash"
@@ -17,6 +18,7 @@ local strpack = string.pack
 local setmetatable = setmetatable
 local tremove = table.remove
 local timenow = time.monotonic
+local pcall = silly.pcall
 
 local tcp_connect = tcp.connect
 local tcp_close = tcp.close
@@ -39,12 +41,10 @@ local pmt
 --- @field warning_count number
 --- @field param_count number
 --- @field field_count number
---- @field params row[]
---- @field fields row[]
 
 --- @class conn
 --- @field pool pool
---- @field fd number				#socket fd
+--- @field fd silly.net.tcp.conn?		#TCP connection
 --- @field auth_plugin_name string		#auth plugin name
 --- @field connection_id number			#connection id
 --- @field packet_no number			#packet number
@@ -55,7 +55,7 @@ local pmt
 --- @field server_capabilities number		#server capabilities
 --- @field server_collation number		#server collation
 --- @field server_status number			#server status
---- @field stmt_cache stmt[]			#statement cache
+--- @field stmt_cache table<string, stmt>	#statement cache
 --- @field is_broken boolean			#connection is broken
 --- @field is_autocommit boolean		#connection is autocommit
 
@@ -97,13 +97,8 @@ local pmt
 --- @class err_packet {
 ---	@field type string
 ---	@field errno number?		#int<2>
----     #progress reporting
---- 	@field stage number?		#int<1>
---- 	@field progress number?		#int<1>
---- 	@field progress_info string?	#string<lenenc>
---- 	#else
---- 	@field sql_stage string?	#string<lenenc>
---- 	@field message string?		#string<EOF>
+---	@field sqlstate string?
+---	@field message string
 --- }
 
 --- @class local_infile_packet {
@@ -121,13 +116,13 @@ local pmt
 --- }
 
 --- @class column_def {
----	@field name string
----	@field type number
----	@field is_signed boolean
+---     @field [1] string  # name
+---     @field [2] integer # field type
+---     @field [3] integer # field flags
 --- }
 
 --- @class row {
----	@field [string] string
+---	@field [string] string|number
 --- }
 
 -- constants
@@ -244,20 +239,38 @@ local begin_packet = strpack("<I3Bc6", 6, 0, COM_BEGIN)
 local commit_packet = strpack("<I3Bc7", 7, 0, COM_COMMIT)
 local rollback_packet = strpack("<I3Bc9", 9, 0, COM_ROLLBACK)
 
---- @overload fun(data:string, pos:number): number|nil, number
+--- @overload fun(data:string, pos:integer?): integer?, integer?, string?
 local parse_lenenc = c.parse_lenenc
---- @overload fun(packet:string): ok_packet
+--- @overload fun(packet:string): ok_packet?, string?
 local parse_ok_packet = c.parse_ok_packet
---- @overload fun(packet:string): eof_packet
+--- @overload fun(packet:string): eof_packet?, string?
 local parse_eof_packet = c.parse_eof_packet
---- @overload fun(packet:string): err_packet
+--- @overload fun(packet:string): err_packet?, string?
 local parse_err_packet = c.parse_err_packet
---- @overload fun(packet:string): column_def
+--- @overload fun(packet:string): column_def?, string?
 local parse_column_def = c.parse_column_def
---- @overload fun(data:string, cols:table<string|number, table>): table<string|number, any>
+--- @overload fun(data:string, cols:column_def[]): row?, string?
 local parse_row_data_binary = c.parse_row_data_binary
 --- @overload fun(prepare_id: number, param_count: number, cursor_type: number, params...): string
 local compose_stmt_execute = c.compose_stmt_execute
+
+local function protocol_error(conn, message)
+	conn.is_broken = true
+	return {type = "ERR", message = message}
+end
+
+local function parse_err(conn, data)
+	local pkt, err = parse_err_packet(data)
+	return pkt or protocol_error(conn, err)
+end
+
+local function parse_ok(conn, data)
+	local pkt, err = parse_ok_packet(data)
+	if not pkt then
+		return nil, protocol_error(conn, err)
+	end
+	return pkt, nil
+end
 
 local function compute_token(password, scramble)
 	if password == "" then
@@ -347,7 +360,7 @@ local function _mysql_login(conn)
 		}
 	end
 	if strbyte(packet) == ERR then
-		return false, parse_err_packet(packet)
+		return false, parse_err(conn, packet)
 	end
 	local protocol_ver = strbyte(packet)
 	if protocol_ver ~= 10 then
@@ -535,7 +548,7 @@ local function _mysql_login(conn)
 			-- Check for error packet (e.g., invalid user)
 			local pkey_first_byte = strbyte(data)
 			if pkey_first_byte == ERR then
-				return false, parse_err_packet(data)
+				return false, parse_err(conn, data)
 			end
 
 			-- For debugging: check if this is an OK packet (authentication might have succeeded)
@@ -761,7 +774,7 @@ local function _mysql_login(conn)
 	end
 
 	if first_byte == ERR then
-		return false, parse_err_packet(data)
+		return false, parse_err(conn, data)
 	end
 	if first_byte == OK then
 		conn.is_broken = false
@@ -774,40 +787,48 @@ local function _mysql_login(conn)
 end
 
 --- @param conn conn
---- @param array column_def[]
+--- @param count integer
+--- @param cols? column_def[] Omit to discard the parsed definitions.
 --- @return boolean, err_packet? error
-local function recv_col_def_packet(conn, array)
-	local i = #array + 1
-	while true do
-		local data , err = read_packet(conn)
+local function recv_col_def_packet(conn, count, cols)
+	for i = 1, count do
+		local data, err = read_packet(conn)
 		if not data then
-			return false, {
-				type = "ERR",
-				message = err,
-			}
+			return false, {type = "ERR", message = err}
 		end
-		local first = strbyte(data)
-		if first == EOF then
-			break
+		if strbyte(data) == ERR then
+			return false, parse_err(conn, data)
 		end
-		array[i] = parse_column_def(data)
-		i = i + 1
+		local col, perr = parse_column_def(data)
+		if not col then
+			return false, protocol_error(conn, perr)
+		end
+		if cols then
+			cols[i] = col
+		end
+	end
+	local data, err = read_packet(conn)
+	if not data then
+		return false, {type = "ERR", message = err}
+	end
+	if strbyte(data) == ERR then
+		return false, parse_err(conn, data)
+	end
+	local eof, perr = parse_eof_packet(data)
+	if not eof then
+		return false, protocol_error(conn, "Invalid column definition EOF: " .. perr)
 	end
 	return true, nil
 end
 
 --- @param conn conn
 --- @param sql string
---- @return stmt|? stmt, err_packet? error
+--- @return stmt? stmt, err_packet? error
 local function prepare(conn, sql)
-	local ok, data ,err
-	ok, err = tcp_write(conn.fd, prepare_pkt_cache[sql])
+	local ok, data, err
+	ok, err = conn.fd:write(prepare_pkt_cache[sql])
 	if not ok then
-		conn.is_broken = true
-		return nil, {
-			type = "ERR",
-			message = "failed to write prepare packet: " .. err,
-		}
+		return nil, protocol_error(conn, "failed to write prepare packet: " .. err)
 	end
 	data, err = read_packet(conn)
 	if not data then
@@ -817,20 +838,24 @@ local function prepare(conn, sql)
 		}
 	end
 	local typ = strbyte(data, 1)
+	if typ == ERR then
+		return nil, parse_err(conn, data)
+	end
 	if typ ~= OK then
-		return nil, parse_err_packet(data)
+		return nil, protocol_error(conn, "unexpected prepare packet type: " .. typ)
+	end
+	if #data < 12 then
+		return nil, protocol_error(conn, "truncated prepare ok packet")
 	end
 	local prepare_id, field_count, param_count, warning_count = strunpack("<I4I2I2xI2", data, 2)
-	local fields = {}
-	local params = {}
 	if param_count > 0 then
-		ok, err = recv_col_def_packet(conn, params)
+		ok, err = recv_col_def_packet(conn, param_count)
 		if not ok then
 			return nil, err
 		end
 	end
 	if field_count > 0 then
-		ok, err = recv_col_def_packet(conn, fields)
+		ok, err = recv_col_def_packet(conn, field_count)
 		if not ok then
 			return nil, err
 		end
@@ -841,43 +866,51 @@ local function prepare(conn, sql)
 		field_count = field_count or 0,
 		param_count = param_count or 0,
 		warning_count = warning_count or 0,
-		params = params,
-		fields = fields
 	}, nil
 end
 
 -----------------------------connection--------------------------
 
---- @param self conn
---- @return ok_packet? result, err_packet? error
-local function conn_ping(self)
-	local ok, err = tcp_write(self.fd, ping_packet)
-	if not ok then
-		self.is_broken = true
-		return nil, {
-			type = "ERR",
-			message = "failed to write ping packet: " .. err
-		}
+-- PING and transaction commands expect a single OK or ERR response.
+local function command(packet, ends_transaction)
+	return function(conn)
+		if ends_transaction and conn.is_autocommit then
+			return nil, {type = "ERR", message = "not in transaction"}
+		end
+		conn.packet_no = 0
+		local ok, err = conn.fd:write(packet)
+		if not ok then
+			return nil, protocol_error(conn, "failed to write packet: " .. err)
+		end
+		local data, err = read_packet(conn)
+		if not data then
+			return nil, {type = "ERR", message = err}
+		end
+		if strbyte(data) == ERR then
+			return nil, parse_err(conn, data)
+		end
+		local result, err = parse_ok(conn, data)
+		if result and ends_transaction then
+			conn.is_autocommit = true
+		end
+		return result, err
 	end
-	local data, err = read_packet(self)
-	if not data then
-		return nil, {
-			type = "ERR",
-			message = "failed to read ping packet: " .. err
-		}
-	end
-	return parse_ok_packet(data), nil
 end
+
+local conn_ping = command(ping_packet)
+local conn_begin = command(begin_packet)
+local conn_commit = command(commit_packet, true)
+local conn_rollback = command(rollback_packet, true)
 
 --- @param conn conn
 --- @param sql string
 --- @vararg any
 --- @return ok_packet|row[]|nil result, err_packet? error
 local function conn_query(conn, sql, ...)
-	local err
 	local cache = conn.stmt_cache
 	local stmt = cache[sql]
 	if not stmt then
+		local err
 		stmt, err = prepare(conn, sql)
 		if not stmt then
 			return nil, err
@@ -887,42 +920,11 @@ local function conn_query(conn, sql, ...)
 	conn.packet_no = -1
 	local stmt_packet = compose_stmt_execute(stmt.prepare_id, stmt.param_count, CURSOR_TYPE_NO_CURSOR, ...)
 	local querypacket = compose_packet(conn, stmt_packet)
-	local ok, err = tcp_write(conn.fd, querypacket)
+	local ok, werr = conn.fd:write(querypacket)
 	if not ok then
-		conn.is_broken = true
-		return nil, {
-			type = "ERR",
-			message = "failed to write execute packet: " .. err,
-		}
+		return nil, protocol_error(conn, "failed to write execute packet: " .. werr)
 	end
-	-- read execute result
-	local data, errstr = read_packet(conn)
-	if not data then
-		return nil, {
-			type = "ERR",
-			message = errstr,
-		}
-	end
-	local first = strbyte(data)
-	if first == ERR then
-		return nil, parse_err_packet(data)
-	end
-	if first == OK then
-		return parse_ok_packet(data), nil
-	end
-	-- result set
-	-- metadata
-	local field_count, _ = parse_lenenc(data, 1)
-	local cols = {}
-	if field_count > 0 then
-		local ok, err = recv_col_def_packet(conn, cols)
-		if not ok then
-			return nil, err
-		end
-	end
-
-	local i = 0
-	local rows = {}
+	local rows, result
 	while true do
 		local data, errstr = read_packet(conn)
 		if not data then
@@ -932,55 +934,58 @@ local function conn_query(conn, sql, ...)
 			}
 		end
 		local first = strbyte(data)
-		if first == EOF then
-			local eof = parse_eof_packet(data)
-			if eof.status_flags & SERVER_MORE_RESULTS_EXISTS == 0 then -- no more result set
-				break
-			end
-		else
-			i = i + 1
-			rows[i] = parse_row_data_binary(data, cols)
-		end
-	end
-	return rows, nil
-end
-
-local function conn_close_transaction(packet)
-	--- @param conn conn
-	--- @return ok_packet? result, err_packet? error
-	return function(conn)
-		if conn.is_autocommit then
-			return nil, {
-				type = "ERR",
-				message = "not in transaction",
-			}
-		end
-		conn.is_autocommit = true
-		local ok, err = tcp_write(conn.fd, packet)
-		if not ok then
-			conn.is_broken = true
-			return nil, {
-				type = "ERR",
-				message = "failed to write packet: " .. err,
-			}
-		end
-		local data, errstr = read_packet(conn)
-		if not data then
-			return nil, {
-				type = "ERR",
-				message = errstr,
-			}
-		end
-		local first = strbyte(data)
 		if first == ERR then
-			return nil, parse_err_packet(data)
+			return nil, parse_err(conn, data)
 		end
-		return parse_ok_packet(data), nil
+		local status
+		if first == OK then
+			local err
+			result, err = parse_ok(conn, data)
+			if not result then
+				return nil, err
+			end
+			status = result.server_status
+		else
+			local field_count, pos, perr = parse_lenenc(data, 1)
+			if not field_count or pos ~= #data + 1 or
+				field_count < 1 or field_count > 0xffff then
+				return nil, protocol_error(conn, perr or "invalid field count")
+			end
+			local cols = {}
+			local ok, cerr = recv_col_def_packet(conn, field_count, cols)
+			if not ok then
+				return nil, cerr
+			end
+			rows = rows or {}
+			while true do
+				data, errstr = read_packet(conn)
+				if not data then
+					return nil, {type = "ERR", message = errstr}
+				end
+				first = strbyte(data)
+				if first == ERR then
+					return nil, parse_err(conn, data)
+				end
+				if first == EOF and #data < 9 then
+					local eof, eerr = parse_eof_packet(data)
+					if not eof then
+						return nil, protocol_error(conn, eerr)
+					end
+					status = eof.status_flags
+					break
+				end
+				local row, rerr = parse_row_data_binary(data, cols)
+				if not row then
+					return nil, protocol_error(conn, rerr)
+				end
+				rows[#rows + 1] = row
+			end
+		end
+		if status & SERVER_MORE_RESULTS_EXISTS == 0 then
+			return rows or result, nil
+		end
 	end
 end
-
-local conn_commit = conn_close_transaction(commit_packet)
-local conn_rollback = conn_close_transaction(rollback_packet)
 
 --- @param conn conn
 local function conn_close(conn)
@@ -1195,27 +1200,10 @@ local function pool_begin(self)
 	if not conn then
 		return nil, err
 	end
-	local ok, err = tcp_write(conn.fd, begin_packet)
+	local ok, err = conn_begin(conn)
 	if not ok then
-		conn.is_broken = true
 		conn_close(conn)
-		return nil, {
-			type = "ERR",
-			message = "failed to write begin packet: " .. err,
-		}
-	end
-	local data, errstr = read_packet(conn)
-	if not data then
-		conn_close(conn)
-		return nil, {
-			type = "ERR",
-			message = errstr,
-		}
-	end
-	local first = strbyte(data)
-	if first == ERR then
-		conn_close(conn)
-		return nil, parse_err_packet(data)
+		return nil, err
 	end
 	conn.is_autocommit = false
 	return conn, nil
