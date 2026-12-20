@@ -12,6 +12,7 @@
 - `client.close()` to gracefully shut down pooled connections.
 
 ### Changed
+- etcd: `client:watch()` waits for the server to confirm the watch. If the server rejects it, the call returns `nil, err`.
 - Use `filter_put` and `filter_delete` to skip PUT and DELETE events in etcd watches. `client:watch()` ignores the old `NOPUT`, `NODELETE` and `filters` options.
 - In the etcd client, `watcher:cancel()` takes effect locally even while disconnected. `read()` returns queued events before reporting `"watch canceled"`.
 - etcd: `get()`, `watch()` and `delete()` raise an error if you use more than one of `prefix = true`, `fromkey = true` and `range_end`.

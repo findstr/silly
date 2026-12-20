@@ -598,7 +598,7 @@ end)
 
 ### client:watch(req)
 
-监视 etcd 中键的变化事件。当键被创建、修改或删除时，会收到通知。
+调用会等待 etcd 确认监视已创建。成功返回后就可以立即写入目标键。连接失败时，客户端会持续重试，直到服务端响应或客户端关闭。
 
 - **参数**:
   - `req`: `table` - 请求参数
@@ -619,7 +619,6 @@ end)
 - **示例**:
 
 ```lua validate
-local silly = require "silly"
 local etcd = require "silly.store.etcd"
 local task = require "silly.task"
 
@@ -628,21 +627,18 @@ task.fork(function()
         endpoints = {"127.0.0.1:2379"},
     }
 
-    -- 启动监视协程
+    local stream, err = client:watch {key = "config/", prefix = true}
+    if not stream then
+        print("Watch failed:", err)
+        client:close()
+        return
+    end
+
     task.fork(function()
-        local stream, err = client:watch {
-            key = "config/",
-            prefix = true,
-        }
-
-        if not stream then
-            print("Watch failed:", err)
-            return
-        end
-
         print("Watching config/ prefix...")
 
-        while true do
+        local deleted = false
+        while not deleted do
             local res, err = stream:read()
             if not res then
                 print("Watch error:", err)
@@ -654,23 +650,19 @@ task.fork(function()
                 if event.type == "PUT" then
                     print("PUT:", event.kv.key, "=", event.kv.value)
                 elseif event.type == "DELETE" then
+                    deleted = event.kv.key == "config/app"
                     print("DELETE:", event.kv.key)
                 end
             end
         end
 
-        stream:close()
+        stream:cancel()
+        client:close()
     end)
 
     -- 主协程进行一些修改，触发监视事件
-    silly.sleep(100)  -- 等待监视就绪
-
     client:put {key = "config/app", value = "v1"}
-    silly.sleep(50)
-
     client:put {key = "config/app", value = "v2"}
-    silly.sleep(50)
-
     client:delete {key = "config/app"}
 end)
 ```
@@ -810,7 +802,7 @@ end)
 实时监听配置变化并更新应用状态：
 
 ```lua validate
-local silly = require "silly"
+local time = require "silly.time"
 local etcd = require "silly.store.etcd"
 local json = require "silly.encoding.json"
 local task = require "silly.task"
@@ -823,17 +815,18 @@ task.fork(function()
     -- 当前配置
     local current_config = {}
 
+    local stream = client:watch {
+        key = "/config/app/",
+        prefix = true,
+    }
+
+    if not stream then
+        client:close()
+        return
+    end
+
     -- 启动监听协程
     task.fork(function()
-        local stream = client:watch {
-            key = "/config/app/",
-            prefix = true,
-        }
-
-        if not stream then
-            return
-        end
-
         print("Watching configuration changes...")
 
         while true do
@@ -864,12 +857,10 @@ task.fork(function()
             end
         end
 
-        stream:close()
+        stream:cancel()
     end)
 
     -- 主线程：初始化配置
-    silly.sleep(100)
-
     local init_res = client:get {
         key = "/config/app/",
         prefix = true,
@@ -883,19 +874,19 @@ task.fork(function()
     end
 
     -- 模拟配置变化
-    silly.sleep(1000)
+    time.sleep(1000)
     client:put {
         key = "/config/app/timeout",
         value = json.encode({value = 30, unit = "seconds"}),
     }
 
-    silly.sleep(1000)
+    time.sleep(1000)
     client:put {
         key = "/config/app/timeout",
         value = json.encode({value = 60, unit = "seconds"}),
     }
 
-    silly.sleep(1000)
+    time.sleep(1000)
     client:delete {key = "/config/app/timeout"}
 end)
 ```

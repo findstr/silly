@@ -205,18 +205,16 @@ testaux.case("Test 4: Watch operations", function()
 	}
 	testaux.assertneq(c, nil, "Test 4.1: Connect to etcd")
 
-	-- Start at a known revision so the write can race with watch creation.
-	local before = assert(c:delete { key = "/test/watch/", prefix = true })
+	assert(c:delete { key = "/test/watch/", prefix = true })
 
 	-- Test 4.2: Watch a key
 	local watcher, err = c:watch {
 		key = "/test/watch/key1",
-		start_revision = before.header.revision + 1,
 	}
 	testaux.assertneq(watcher, nil, "Test 4.2: Create watcher")
 
 	-- Test 4.3: Put a key
-	local put = assert(c:put { key = "/test/watch/key1", value = "watched_value" })
+	assert(c:put { key = "/test/watch/key1", value = "watched_value" })
 
 	-- Test 4.4: Receive watch event
 	local watch_res, watch_err = read_watch(watcher)
@@ -232,7 +230,6 @@ testaux.case("Test 4: Watch operations", function()
 	local watcher2, err = c:watch {
 		key = "/test/watch/",
 		prefix = true,
-		start_revision = put.header.revision + 1,
 	}
 	testaux.assertneq(watcher2, nil, "Test 4.9: Create prefix watcher")
 

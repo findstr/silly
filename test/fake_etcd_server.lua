@@ -538,7 +538,7 @@ function M:set_lease_handler(handler)
 end
 
 ---Set custom Watch handler for testing edge cases
----@param handler function
+---@param handler function?
 function M:set_watch_handler(handler)
 	self.watch_handler = handler
 end

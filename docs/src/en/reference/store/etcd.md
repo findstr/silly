@@ -609,7 +609,7 @@ Tear the client down: close the watch stream, stop the lease keep-alive coroutin
 
 ### client:watch(req)
 
-Watches for change events on keys in etcd. Receives notifications when keys are created, modified, or deleted.
+The call waits for etcd to confirm the watch. Once it returns a watcher, you can write to the key right away. The client retries connection failures until the server replies or you close the client.
 
 - **Parameters**:
   - `req`: `table` - Request parameters
@@ -630,7 +630,6 @@ Watches for change events on keys in etcd. Receives notifications when keys are 
 - **Example**:
 
 ```lua validate
-local silly = require "silly"
 local etcd = require "silly.store.etcd"
 local task = require "silly.task"
 
@@ -639,21 +638,18 @@ task.fork(function()
         endpoints = {"127.0.0.1:2379"},
     }
 
-    -- Start watch coroutine
+    local stream, err = client:watch {key = "config/", prefix = true}
+    if not stream then
+        print("Watch failed:", err)
+        client:close()
+        return
+    end
+
     task.fork(function()
-        local stream, err = client:watch {
-            key = "config/",
-            prefix = true,
-        }
-
-        if not stream then
-            print("Watch failed:", err)
-            return
-        end
-
         print("Watching config/ prefix...")
 
-        while true do
+        local deleted = false
+        while not deleted do
             local res, err = stream:read()
             if not res then
                 print("Watch error:", err)
@@ -665,23 +661,19 @@ task.fork(function()
                 if event.type == "PUT" then
                     print("PUT:", event.kv.key, "=", event.kv.value)
                 elseif event.type == "DELETE" then
+                    deleted = event.kv.key == "config/app"
                     print("DELETE:", event.kv.key)
                 end
             end
         end
 
-        stream:close()
+        stream:cancel()
+        client:close()
     end)
 
     -- Main coroutine makes some changes to trigger watch events
-    silly.sleep(100)  -- Wait for watch to be ready
-
     client:put {key = "config/app", value = "v1"}
-    silly.sleep(50)
-
     client:put {key = "config/app", value = "v2"}
-    silly.sleep(50)
-
     client:delete {key = "config/app"}
 end)
 ```
@@ -821,7 +813,7 @@ end)
 Real-time monitoring of configuration changes and updating application state:
 
 ```lua validate
-local silly = require "silly"
+local time = require "silly.time"
 local etcd = require "silly.store.etcd"
 local json = require "silly.encoding.json"
 local task = require "silly.task"
@@ -834,17 +826,18 @@ task.fork(function()
     -- Current configuration
     local current_config = {}
 
+    local stream = client:watch {
+        key = "/config/app/",
+        prefix = true,
+    }
+
+    if not stream then
+        client:close()
+        return
+    end
+
     -- Start watch coroutine
     task.fork(function()
-        local stream = client:watch {
-            key = "/config/app/",
-            prefix = true,
-        }
-
-        if not stream then
-            return
-        end
-
         print("Watching configuration changes...")
 
         while true do
@@ -875,12 +868,10 @@ task.fork(function()
             end
         end
 
-        stream:close()
+        stream:cancel()
     end)
 
     -- Main thread: Initialize configuration
-    silly.sleep(100)
-
     local init_res = client:get {
         key = "/config/app/",
         prefix = true,
@@ -894,19 +885,19 @@ task.fork(function()
     end
 
     -- Simulate configuration changes
-    silly.sleep(1000)
+    time.sleep(1000)
     client:put {
         key = "/config/app/timeout",
         value = json.encode({value = 30, unit = "seconds"}),
     }
 
-    silly.sleep(1000)
+    time.sleep(1000)
     client:put {
         key = "/config/app/timeout",
         value = json.encode({value = 60, unit = "seconds"}),
     }
 
-    silly.sleep(1000)
+    time.sleep(1000)
     client:delete {key = "/config/app/timeout"}
 end)
 ```

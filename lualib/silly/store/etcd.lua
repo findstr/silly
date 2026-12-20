@@ -4,6 +4,7 @@ local time = require "silly.time"
 local logger = require "silly.logger"
 local grpc = require "silly.net.grpc"
 local v3proto = require "silly.store.etcd.v3.proto"
+local queue = require "silly.adt.queue"
 local channel = require "silly.sync.channel"
 local pb = require "pb"
 
@@ -17,6 +18,7 @@ local RETRY_CONN_WAIT<const> = 500
 ---@class silly.store.etcd.watcher
 ---@field watchid integer
 ---@field client silly.store.etcd.client?
+---@field created boolean -- The server has confirmed this watch at least once.
 ---@field err string?
 ---@field createreq silly.store.etcd.WatchCreateRequest
 ---@field outch silly.sync.channel<silly.store.etcd.WatchResponse>
@@ -214,10 +216,15 @@ local function watch_closeall(watchers, err)
 	end
 end
 
----@param args {c:silly.store.etcd.client, stream:silly.net.grpc.client.bstream}
+---@param args {
+---    c:silly.store.etcd.client,
+---    stream:silly.net.grpc.client.bstream,
+---    pending:silly.adt.queue<integer>,
+---}
 local function watch_recv_task(args)
 	local c = args.c
 	local stream = args.stream
+	local pending = args.pending
 	local watchers = c.watchers
 	while true do
 		local res = stream:read()
@@ -235,20 +242,35 @@ local function watch_recv_task(args)
 			return
 		end
 		---@cast res silly.store.etcd.WatchResponse
-		local w = watchers[res.watch_id]
+		-- etcd replies in order but uses ID -1 when it rejects a watch.
+		local watchid = res.created and pending:pop() or res.watch_id
+		local w = watchers[watchid]
 		if not w then
 			goto continue
 		end
 		if res.canceled then
-			watch_close(w, "watch canceled")
-		elseif not res.created then
+			local reason = res.cancel_reason
+			if not reason or reason == "" or reason == "nil" then
+				-- protoc can set the default for this field to the string "nil".
+				reason = "watch canceled"
+			end
+			watch_close(w, reason)
+			goto continue
+		end
+		if res.created then
+			-- Only the first reply belongs to watch(). Hide later replies from read().
+			if w.created then
+				goto continue
+			end
+			w.created = true
+		else
 			local events = res.events
 			local n = #events
 			if n > 0 then
 				w.createreq.start_revision = events[n].kv.mod_revision + 1
 			end
-			w.outch:push(res)
 		end
+		w.outch:push(res)
 		::continue::
 	end
 end
@@ -291,7 +313,8 @@ local function watch_request_task(c)
 			break
 		end
 		c.watchstream = stream
-		task.fork(watch_recv_task, {c = c, stream = stream})
+		local pending = queue.new()
+		task.fork(watch_recv_task, {c = c, stream = stream, pending = pending})
 
 		-- Send requests after the loop. Calling stream:write() inside the loop can
 		-- yield and let another coroutine change the watchers table.
@@ -313,6 +336,8 @@ local function watch_request_task(c)
 					-- Canceled while another request was waiting for the send window.
 					goto continue
 				end
+				-- A cancel during write() must leave this ID in pending for the late reply.
+				pending:push(id)
 			end
 			local ok, err = stream:write(req)
 			if not ok then
@@ -598,6 +623,7 @@ function M.keepalive(self, id)
 	end
 end
 
+---Wait for the server to confirm the watch.
 ---Watch a key or range. Use at most one of prefix, fromkey and range_end.
 --- @param options {
 ---     key:string,                        -- The key to watch (required)
@@ -636,6 +662,7 @@ function M.watch(self, options)
 	local w = {
 		watchid = id,
 		client = self,
+		created = false,
 		outch = channel.new(),
 		createreq = req,
 	}
@@ -647,6 +674,10 @@ function M.watch(self, options)
 		self.watchreqc:push({create_request = req})
 	elseif not self.watchco then
 		self.watchco = task.fork(watch_request_task, self)
+	end
+	local res, err = w:read()
+	if not res then
+		return nil, err
 	end
 	return w, nil
 end
