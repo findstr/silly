@@ -2,6 +2,7 @@
 local silly = require "silly"
 local task = require "silly.task"
 local time = require "silly.time"
+local channel = require "silly.sync.channel"
 local waitgroup = require "silly.sync.waitgroup"
 local etcd = require "silly.store.etcd"
 local fake_etcd_server = require "test.fake_etcd_server"
@@ -878,6 +879,7 @@ testaux.case("Test 17: Lease keepalive stream reconnection", function()
 	-- Test 17.5: Simulate stream disconnection by closing all streams
 	print("Simulating keepalive stream disconnection...")
 	server:clear_keepalive_requests()  -- Clear to track reconnect requests
+	local keepaliveco = assert(c.keepaliveco)
 	local oldstream = c.keepstream
 	server:close_all_streams()
 
@@ -909,6 +911,7 @@ testaux.case("Test 17: Lease keepalive stream reconnection", function()
 	local final_count = #ka_reqs
 	testaux.assertgt(final_count, count_after, "Test 17.11: Keepalive continues after reconnect")
 	print(string.format("Test 17.12: Total %d keepalive requests, continuous operation confirmed", final_count))
+	testaux.asserteq(c.keepaliveco, keepaliveco, "Test 17.13: Keep the lease task across reconnects")
 
 	c:revoke { ID = lease_id }
 	c:close()
@@ -962,6 +965,26 @@ testaux.case("Test 31: Reuse the same sorted range request", function()
 	testaux.asserteq(req, {
 		key = "/sort/", prefix = true, sort_target = "VALUE", sort_order = "DESCEND", limit = 1,
 	}, "Test 31.3: Keep the caller's range options unchanged")
+end)
+
+testaux.case("Test 32: Close a keepalive stream that arrives after client shutdown", function()
+	reset_server()
+	local c = create_client()
+	local lease = assert(c:grant {TTL = 60})
+	local opened = channel.new()
+	local keepalive = c.lease.LeaseKeepAlive
+	function c.lease:LeaseKeepAlive()
+		local stream = assert(keepalive(self))
+		-- close() cannot see the stream until LeaseKeepAlive() returns.
+		c:close()
+		opened:push(stream)
+		return stream
+	end
+	c:keepalive(lease.ID)
+	local stream = testaux.await(opened, "late keepalive stream")
+	testaux.asserteq(stream.h2stream.closed, true, "Test 32.1: Release the late stream")
+	testaux.asserteq(c.keepstream, nil, "Test 32.2: Do not install the stream")
+	testaux.asserteq(c.keepaliveco, nil, "Test 32.3: Release the keepalive task")
 end)
 
 server:stop()

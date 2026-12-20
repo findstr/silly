@@ -1009,7 +1009,7 @@ end)
 Using leases to implement service health checks:
 
 ```lua validate
-local silly = require "silly"
+local time = require "silly.time"
 local etcd = require "silly.store.etcd"
 local task = require "silly.task"
 
@@ -1060,17 +1060,18 @@ task.fork(function()
             end
         end
 
-        stream:close()
+        stream:cancel()
     end)
 
-    -- Keep service running (lease automatically renews)
-    silly.sleep(15000)
+    -- Keep the heartbeat key alive until the service stops.
+    client:keepalive(lease_id)
+    time.sleep(15000)
 
     -- Revoke lease (simulate service stop)
     print("Stopping service...")
     client:revoke {ID = lease_id}
 
-    silly.sleep(1000)
+    time.sleep(1000)
     print("Service stopped")
 end)
 ```

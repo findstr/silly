@@ -160,7 +160,7 @@ local function lease_send_task(args)
 	local c = args.c
 	local stream = args.stream
 	local keepalives = c.keepalives
-	while not c.closed do
+	while c.keepstream == stream do
 		local tosend = {}
 		local now = time.now()
 		for id, ka in pairs(keepalives) do
@@ -186,6 +186,13 @@ end
 local function lease_recv_task(c)
 	while not c.closed do
 		local stream, err = c.lease:LeaseKeepAlive()
+		-- close() cannot release a stream that LeaseKeepAlive() has not returned yet.
+		if c.closed then
+			if stream then
+				stream:close()
+			end
+			break
+		end
 		if not stream then
 			logger.warn("[etcd] lease keepalive stream error:", err)
 		else
@@ -193,17 +200,22 @@ local function lease_recv_task(c)
 			task.fork(lease_send_task, {c = c, stream = stream})
 			while true do
 				local res = stream:read()
-				if not res then
-					logger.warn("[etcd] lease keepalive read error:", stream.message)
+				if not res or c.closed then
 					break
 				end
 				---@cast res silly.store.etcd.LeaseKeepAliveResponse
 				lease_recv_keepalive(c, res)
 			end
+			if c.closed then
+				break
+			end
+			c.keepstream = nil
 			stream:close()
+			logger.warn("[etcd] lease keepalive read error:", stream.message)
 		end
 		time.sleep(RETRY_CONN_WAIT)
 	end
+	c.keepaliveco = nil
 end
 
 local EOS<const> = {}
@@ -543,16 +555,14 @@ end
 ---@param id integer
 function M.keepalive(self, id)
 	local keepalives = self.keepalives
-	local ka = keepalives[id]
-	if ka then
+	if self.closed or keepalives[id] then
 		return
 	end
 	local now = time.now()
-	ka = {
+	keepalives[id] = {
 		nextkeepalive = now,
 		deadline = now + self.keepalivetimeout,
 	}
-	keepalives[id] = ka
 	if not self.keepaliveco then
 		self.keepaliveco = task.fork(lease_recv_task, self)
 	end
@@ -616,6 +626,7 @@ function M.close(self)
 	end
 	local keepstream = self.keepstream
 	if keepstream then
+		self.keepstream = nil
 		keepstream:close()
 	end
 	self.conn:close()

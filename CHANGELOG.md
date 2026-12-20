@@ -40,6 +40,7 @@
 - Redis: honor close during connection setup and release pending requests on write or malformed reply failures.
 - MySQL: fix parameter encoding, packet and result set decoding, authentication and connection pool cleanup.
 - etcd: honor descending order for all sort targets and keep the sort order when reusing a `get()` request.
+- etcd: close lease keepalive streams that finish opening after the client closes.
 - HTTP/2: fix flow control, graceful shutdown and protocol handling.
 - Buffer: reject read lengths and buffered sizes above `2^31-1` bytes.
 - gRPC: preserve status and message from trailers-only responses.
