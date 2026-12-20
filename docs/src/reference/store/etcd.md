@@ -999,7 +999,7 @@ end)
 使用租约实现服务健康检查：
 
 ```lua validate
-local silly = require "silly"
+local time = require "silly.time"
 local etcd = require "silly.store.etcd"
 local task = require "silly.task"
 
@@ -1050,17 +1050,18 @@ task.fork(function()
             end
         end
 
-        stream:close()
+        stream:cancel()
     end)
 
-    -- 保持服务运行（租约会自动续期）
-    silly.sleep(15000)
+    -- 续租心跳键，直到服务停止。
+    client:keepalive(lease_id)
+    time.sleep(15000)
 
     -- 撤销租约（模拟服务停止）
     print("Stopping service...")
     client:revoke {ID = lease_id}
 
-    silly.sleep(1000)
+    time.sleep(1000)
     print("Service stopped")
 end)
 ```
