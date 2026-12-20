@@ -254,13 +254,13 @@ function M.load(data) end
 ---@return integer? pos Position on error
 function M.loadfile(filename) end
 
----Encode Lua table to protobuf binary format
+---Encode a Lua table as protobuf data. Raise a Lua error if encoding fails.
+---With a buffer, append the data to it and return the same buffer.
+---@overload fun(typename: string, data: table, buffer: pb.buffer): pb.buffer
 ---@param typename string Message type name
 ---@param data table Lua table to encode
----@param buffer pb.buffer? Optional buffer to use
----@return string? encoded Binary protobuf data
----@return string? error Error message
-function M.encode(typename, data, buffer) end
+---@return string encoded Binary protobuf data
+function M.encode(typename, data) end
 
 ---Decode protobuf binary to Lua table
 ---@param typename string Message type name

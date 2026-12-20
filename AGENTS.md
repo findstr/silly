@@ -163,8 +163,12 @@ has worker VMs. Single-threaded Lua does not eliminate lifecycle races.
   the same concept. Explain unfamiliar terms briefly on first use.
 - Write short, natural sentences. Prefer active voice. In comments and
   commit bodies, make the cause and effect clear. Explain what can go
-  wrong and why the code takes this step. Use `we` in comments when it
-  reads naturally. Keep commit subjects in the imperative.
+  wrong and why the code takes or skips a step. Use `we` in comments when
+  it reads naturally. Keep commit subjects in the imperative.
+- When a comment explains a decision that depends on code elsewhere,
+  name the relevant function, task, or shared state and explain how the
+  two parts work together. Keep comments concise without losing that
+  connection.
 
 ## Documentation and changelog
 
