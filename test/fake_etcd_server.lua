@@ -4,6 +4,7 @@ local grpc = require "silly.net.grpc"
 local registrar = require "silly.net.grpc.registrar"
 local v3proto = require "silly.store.etcd.v3.proto"
 local channel = require "silly.sync.channel"
+local testaux = require "test.testaux"
 
 local pairs = pairs
 local ipairs = ipairs
@@ -438,6 +439,8 @@ function WatchHandlers.Watch(self, stream)
 				key = create.key,
 				range_end = create.range_end,
 				start_revision = create.start_revision,
+				filters = create.filters,
+				prev_kv = create.prev_kv,
 				watch_id = id,
 			}
 			storage.watch_created_ch:push(id)
@@ -645,7 +648,7 @@ end
 ---@param n integer
 function M:wait_watch_created(n)
 	for _ = 1, n do
-		self.storage.watch_created_ch:pop()
+		testaux.await(self.storage.watch_created_ch, "watch create request")
 	end
 end
 

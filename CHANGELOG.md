@@ -12,6 +12,7 @@
 - `client.close()` to gracefully shut down pooled connections.
 
 ### Changed
+- Use `filter_put` and `filter_delete` to skip PUT and DELETE events in etcd watches. `client:watch()` ignores the old `NOPUT`, `NODELETE` and `filters` options.
 - Replace MySQL `pool:begin()` with `db:acquire()` followed by `conn:begin()`.
 - MySQL caches up to 128 prepared statements per connection by default. Set `max_stmts` to change the limit or use `0` to disable caching.
 - MySQL pool options `max_idle_time` and `max_lifetime` now use milliseconds, matching `connect_timeout`. Multiply existing values by 1000 to keep the same durations.

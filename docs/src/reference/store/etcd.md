@@ -588,14 +588,14 @@ end)
   - `req`: `table` - 请求参数
     - `key`: `string` (必需) - 要监视的键
     - `prefix`: `boolean|nil` (可选) - 如果为 `true`，监视所有以此为前缀的键
-    - `revision`: `number|nil` (可选) - 从指定版本号开始监视（可用于回放历史事件）
+    - `start_revision`: `integer|nil`（可选）- 从指定版本开始监视，包含该版本。省略或传 `0` 时，监视新的变化。
+    - `prev_kv`: `boolean|nil`（可选）- 如果旧值仍可用，在事件中返回旧值。
     - `progress_notify`: `boolean|nil` (可选) - 如果为 `true`，定期发送进度通知
-    - `filters`: `table|nil` (可选) - 事件过滤器列表
-    - `NOPUT`: `boolean|nil` (可选) - 如果为 `true`，过滤 PUT 事件
-    - `NODELETE`: `boolean|nil` (可选) - 如果为 `true`，过滤 DELETE 事件
+    - `filter_put` - `boolean|nil`（可选）。设为 `true` 时，服务端跳过 PUT 事件。
+    - `filter_delete` - `boolean|nil`（可选）。设为 `true` 时，服务端跳过 DELETE 事件。
 - **返回值**:
-  - 成功: `silly.net.grpc.stream` - gRPC 流对象，用于读取事件
-  - 失败: `nil, string` - nil 和错误信息
+  - 成功: `silly.store.etcd.watcher` - 调用 `stream:read()` 读取事件，调用 `stream:cancel()` 取消监视。
+  - 失败时返回 `nil, err`。
 - **异步**: 是
 - **注意**: 需要调用 `stream:read()` 读取事件，`stream:close()` 关闭监视
 - **示例**:
@@ -1453,7 +1453,7 @@ task.fork(function()
     local stream = client:watch {
         key = "/temp/",
         prefix = true,
-        NOPUT = true,  -- 过滤 PUT 事件
+        filter_put = true,
     }
 
     if stream then
@@ -1469,7 +1469,7 @@ task.fork(function()
             end
         end
 
-        stream:close()
+        stream:cancel()
     end
 end)
 ```

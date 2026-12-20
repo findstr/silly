@@ -871,17 +871,17 @@ testaux.case("Test 20: Filter past watch events and read the deleted value", fun
 
 	-- Both watches start before an event they must skip.
 	local deletes = assert(c:watch {
-		key = key, start_revision = first.header.revision, NOPUT = true, prev_kv = true,
+		key = key, start_revision = first.header.revision, filter_put = true, prev_kv = true,
 	})
 	local puts = assert(c:watch {
-		key = key, start_revision = removed.header.revision, NODELETE = true,
+		key = key, start_revision = removed.header.revision, filter_delete = true,
 	})
 	local d = assert(read_watch(deletes)).events[1]
-	testaux.asserteq(d.type, "DELETE", "Test 20.1: NOPUT skips the first write")
+	testaux.asserteq(d.type, "DELETE", "Test 20.1: filter_put skips the first write")
 	testaux.asserteq(d.kv.mod_revision, removed.header.revision, "Test 20.2: Match the delete")
 	testaux.asserteq(d.prev_kv.value, "old", "Test 20.3: Read the value before deletion")
 	local p = assert(read_watch(puts)).events[1]
-	testaux.asserteq(p.type, "PUT", "Test 20.4: NODELETE skips the deletion")
+	testaux.asserteq(p.type, "PUT", "Test 20.4: filter_delete skips the deletion")
 	testaux.asserteq(p.kv.mod_revision, last.header.revision, "Test 20.5: Match the next write")
 	testaux.asserteq(p.kv.value, "new", "Test 20.6: Read the new value")
 	deletes:cancel()

@@ -66,11 +66,9 @@ local sort_target_num <const> = {
 	VALUE = pb.enum(".etcdserverpb.RangeRequest.SortTarget", "VALUE"),
 }
 
----@enum silly.store.etcd.WatchFilterType
-local watch_filter_type <const> = {
-	NOPUT = pb.enum(".etcdserverpb.WatchCreateRequest.FilterType", "NOPUT"),
-	NODELETE = pb.enum(".etcdserverpb.WatchCreateRequest.FilterType", "NODELETE"),
-}
+---@alias silly.store.etcd.WatchFilterType 0|1
+local NOPUT<const> = pb.enum(".etcdserverpb.WatchCreateRequest.FilterType", "NOPUT")
+local NODELETE<const> = pb.enum(".etcdserverpb.WatchCreateRequest.FilterType", "NODELETE")
 
 ---@param key string
 ---@param options table
@@ -568,29 +566,36 @@ function M.keepalive(self, id)
 	end
 end
 
---- @param req {
+--- @param options {
 ---     key:string,                        -- The key to watch (required)
----     revision:number|nil,               -- The revision version to start watching from (optional)
----     wait:boolean|nil,                  -- If true, blocks and waits for a key change (optional)
+---     start_revision:integer|nil,        -- First revision to include. Zero or nil watches new changes.
 ---     prefix:boolean|nil,                -- If true, watches a prefix of keys (optional)
 ---     range_end:string|nil,              -- The range end for prefix-based watch (optional)
----     filters:table|nil,                 -- The list of filters to apply on the watch (optional)
----     limit:number|nil,                  -- Limits the number of events returned (optional)
+---     fromkey:boolean|nil,               -- Watch all keys at or after this key.
+---     filter_put:boolean|nil,            -- Skip put events.
+---     filter_delete:boolean|nil,         -- Skip delete events.
+---     prev_kv:boolean|nil,               -- Include the previous value.
 ---     progress_notify:boolean|nil,       -- If true, sends a progress notification for the watch (optional)
 --- }
 --- @return silly.store.etcd.watcher?, string? error
-function M.watch(self, req)
+function M.watch(self, options)
+	-- Each watch updates its own start revision when the stream reconnects.
+	local req = {}
+	for k, v in pairs(options) do
+		req[k] = v
+	end
+	local filters
+	if req.filter_put then
+		filters = {NOPUT}
+	end
+	if req.filter_delete then
+		filters = filters or {}
+		filters[#filters + 1] = NODELETE
+	end
+	req.filter_put = nil
+	req.filter_delete = nil
+	req.filters = filters
 	apply_options(req)
-	local filters = {}
-	for k, v in pairs(watch_filter_type) do
-		if req[k] then
-			req[k] = nil
-			filters[#filters + 1] = v
-		end
-	end
-	if #filters > 0 then
-		req.filters = filters
-	end
 	local id = self.watchidx
 	self.watchidx = self.watchidx + 1
 	local watchreqc = self.watchreqc

@@ -38,6 +38,13 @@ local function wait_watch_created(n)
 	server:wait_watch_created(n)
 end
 
+local function read_watch(w)
+	local done = testaux.forkresult(function()
+		return w:read()
+	end)
+	return testaux.awaitresult(done, "watch response")
+end
+
 -- Test 1: Basic CRUD operations with edge cases
 testaux.case("Test 1: Basic CRUD edge cases", function()
 	print("-----Test 1: Basic CRUD edge cases-----")
@@ -659,46 +666,46 @@ testaux.case("Test 12: Custom handler override", function()
 	testaux.success("Test 12: Custom handler override passed")
 end)
 
--- Test 13: Watch with filters and options
 testaux.case("Test 13: Watch with filters", function()
-	print("-----Test 13: Watch with filters-----")
 	reset_server()
-
 	local c = create_client()
-
-	-- Test 13.1: Watch with NOPUT filter (currently not fully implemented in fake server)
-	-- This test verifies the client can send filter options
-	local w = c:watch {
-		key = "/filter/test",
-		NOPUT = true,  -- Filter out PUT events
-	}
-	wait_watch_created(1)
-
-	-- Even though filter may not be implemented, watch should be created
-	testaux.assertneq(w, nil, "Test 13.1: Watch with NOPUT filter created")
-
-	-- Test 13.2: Watch with prev_kv option
-
-	local wg = waitgroup.new()
-	local w2 = c:watch {
-		key = "/prevkv/test",
-		-- prev_kv = true,  -- Request previous value in events
-	}
-	wait_watch_created(1)
-	wg:fork(function()
-		local res = w2:read()
-		testaux.assertneq(res, nil, "Test 13.2: Watch with prev_kv receives event")
-		w:cancel()
-		w2:cancel()
-	end)
-	wg:fork(function()
-		c:put { key = "/prevkv/test", value = "old" }
-		c:put { key = "/prevkv/test", value = "new" }
-	end)
-	wg:wait()
+	assert(c:watch {key = "/filter/test", filter_put = true})
+	local w = assert(c:watch {key = "/prevkv/test", filter_delete = true, prev_kv = true})
+	server:wait_watch_created(2)
+	local requests = server:get_watch_requests()
+	testaux.asserteq(requests[1].filters, {"NOPUT"}, "Test 13.1: Ask the server to skip puts")
+	testaux.asserteq(requests[2].prev_kv, true, "Test 13.2: Request the previous value")
+	testaux.asserteq(requests[2].filters, {"NODELETE"}, "Test 13.3: Ask the server to skip deletes")
+	assert(c:put {key = "/prevkv/test", value = "new"})
+	local res = assert(read_watch(w))
+	testaux.asserteq(res.events[1].kv.value, "new", "Test 13.4: Receive puts")
 	c:close()
+end)
 
-	testaux.success("Test 13: Watch with filters passed")
+testaux.case("Test 13.5: Ignore raw watch filters", function()
+	reset_server()
+	local c = create_client()
+	local opts = {key = "/raw", filters = {"INVALID"}}
+	assert(c:watch(opts))
+	server:wait_watch_created(1)
+	testaux.asserteq(server:get_watch_requests()[1].filters, {}, "Test 13.5: Send no filters")
+	testaux.asserteq(opts.filters, {"INVALID"}, "Test 13.5: Leave the caller's options unchanged")
+	c:close()
+end)
+
+testaux.case("Test 13.6: Only enabled watch filters reach the server", function()
+	reset_server()
+	local c = create_client()
+	assert(c:watch {key = "/none", NOPUT = true, NODELETE = true})
+	server:wait_watch_created(1)
+	assert(c:watch {key = "/both", filter_put = true, filter_delete = true})
+	assert(c:watch {key = "/off", filter_put = false, filter_delete = false})
+	server:wait_watch_created(2)
+	local requests = server:get_watch_requests()
+	testaux.asserteq(requests[1].filters, {}, "Test 13.6: Ignore unknown options")
+	testaux.asserteq(requests[2].filters, {"NOPUT", "NODELETE"}, "Test 13.6: Skip both event types")
+	testaux.asserteq(requests[3].filters, {}, "Test 13.6: Keep both event types")
+	c:close()
 end)
 
 -- Test 14: Compact operation
