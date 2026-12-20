@@ -901,6 +901,30 @@ testaux.case("Test 18: Descending range order for each sort target", function()
 	c:close()
 end)
 
+testaux.case("Test 19: Resume a watch before the first event", function()
+	reset_server()
+	local c = create_client()
+	local put = assert(c:put {key = "/seed", value = "old"})
+	local latest = assert(c:put {key = "/seed", value = "new"})
+	local rev = latest.header.revision
+	assert(c:watch {key = "/default"})
+	assert(c:watch {key = "/zero", start_revision = 0})
+	assert(c:watch {key = "/history", start_revision = put.header.revision})
+	testaux.asserteq(#server:get_watch_requests(), 3, "Test 19.1: Wait for all three watches")
+
+	server:clear_watch_requests()
+	server:close_all_streams()
+	server:wait_watch_created(3)
+	local starts = {}
+	for _, req in ipairs(server:get_watch_requests()) do
+		starts[req.key] = req.start_revision or 0
+	end
+	c:close()
+	testaux.asserteq(starts["/default"], rev, "Test 19.2: Resume at the creation revision")
+	testaux.asserteq(starts["/zero"], rev, "Test 19.3: Zero uses the same revision")
+	testaux.asserteq(starts["/history"], put.header.revision, "Test 19.4: Keep an explicit revision")
+end)
+
 testaux.case("Test 20: Close the client before the server confirms a watch", function()
 	reset_server()
 	local c = create_client()
@@ -957,6 +981,28 @@ testaux.case("Test 21: A rejected watch does not block other watches", function(
 	local res = assert(read_watch(w))
 	testaux.asserteq(res.events[1].kv.value, "ok", "Test 21.3: Read the first event")
 	c:close()
+end)
+
+testaux.case("Test 22: Resume after the last watch progress notification", function()
+	reset_server()
+	local c = create_client()
+	local first = assert(c:put {key = "/other", value = "old"})
+	local w = assert(c:watch {
+		key = "/quiet", start_revision = first.header.revision, progress_notify = true,
+	})
+	local latest = assert(c:put {key = "/other", value = "new"})
+	local storage = server:get_storage()
+	local peer = storage.watchers[w.watchid]
+	peer.stream:write {watch_id = w.watchid, header = storage:header()}
+	local res = assert(read_watch(w))
+	testaux.asserteq(#res.events, 0, "Test 22.1: Deliver the progress notification")
+	server:clear_watch_requests()
+	server:close_all_streams()
+	server:wait_watch_created(1)
+	local req = server:get_watch_requests()[1]
+	c:close()
+	testaux.asserteq(req.start_revision, latest.header.revision + 1,
+		"Test 22.2: Skip revisions covered by the progress notification")
 end)
 
 testaux.case("Test 23: Retry a watch if the stream closes before the first reply", function()
@@ -1177,6 +1223,39 @@ testaux.case("Test 29: Close a watch stream that arrives after client shutdown",
 	testaux.asserteq(peer.request, nil, "Test 29.5: Do not send a watch request")
 end)
 
+testaux.case("Test 30: Stop all watches when the server rejects the watch stream", function()
+	reset_server()
+	local c = create_client()
+	server:set_watch_handler(function(_, stream, srv)
+		server:set_watch_handler(nil)
+		local req = assert(stream:read())
+		local id = req.create_request.watch_id
+		stream:write {header = srv.storage:header(), watch_id = id, created = true}
+		stream:write {header = srv.storage:header(), watch_id = id}
+		assert(stream:read())
+		return {code = code.PERMISSION_DENIED, message = "permission denied"}
+	end)
+	local active = assert(c:watch {key = "/active", progress_notify = true})
+	local pending = testaux.forkresult(function()
+		return c:watch {key = "/pending"}
+	end)
+	local w, err = testaux.awaitresult(pending, "watch stream rejection")
+	testaux.asserteq(w, nil, "Test 30.1: Do not retry a rejected stream")
+	testaux.asserteq(err, "permission denied", "Test 30.2: Fail the pending watch")
+	local res = assert(read_watch(active))
+	testaux.asserteq(res.watch_id, active.watchid, "Test 30.3: Keep the queued progress reply")
+	res, err = read_watch(active)
+	testaux.asserteq(res, nil, "Test 30.4: End the active watch")
+	testaux.asserteq(err, "permission denied", "Test 30.5: Report the same stream error")
+	testaux.asserteq(c.watchco, nil, "Test 30.6: Stop reconnecting after rejection")
+	local done = testaux.forkresult(function()
+		return c:watch {key = "/new"}
+	end)
+	assert(testaux.awaitresult(done, "start a new watch after rejection"))
+	c:close()
+	testaux.asserteq(#server:get_watch_requests(), 1, "Test 30.7: Only send the new watch")
+end)
+
 testaux.case("Test 31: Reuse the same sorted range request", function()
 	reset_server()
 	local c = create_client()
@@ -1213,6 +1292,28 @@ testaux.case("Test 32: Close a keepalive stream that arrives after client shutdo
 	testaux.asserteq(stream.h2stream.closed, true, "Test 32.1: Release the late stream")
 	testaux.asserteq(c.keepstream, nil, "Test 32.2: Do not install the stream")
 	testaux.asserteq(c.keepaliveco, nil, "Test 32.3: Release the keepalive task")
+end)
+
+testaux.case("Test 33: Reject a watch while the first write is blocked", function()
+	reset_server()
+	local c = create_client()
+	server:set_watch_handler(function()
+		server:set_watch_handler(nil)
+		-- Reject the stream without reading the request or increasing the send window.
+		return {code = code.UNAUTHENTICATED}
+	end)
+	local done = testaux.forkresult(function()
+		local w, err = c:watch {key = string.rep("k", 65536)}
+		testaux.asserteq(w, nil, "Test 33.1: Stop the blocked write")
+		testaux.asserteq(err, "UNAUTHENTICATED", "Test 33.2: Use the status when there is no message")
+		-- The old writer may still be waking up when this watch starts.
+		return c:watch {key = "/new"}
+	end)
+	local w = assert(testaux.awaitresult(done, "watch immediately after rejection"))
+	local requests = server:get_watch_requests()
+	c:close()
+	testaux.asserteq(#requests, 1, "Test 33.3: Do not replay the rejected watch")
+	testaux.asserteq(requests[1].watch_id, w.watchid, "Test 33.4: Send the new request")
 end)
 
 testaux.case("Test 34: Read and delete all keys with an empty start key", function()

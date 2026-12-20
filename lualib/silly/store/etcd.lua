@@ -3,6 +3,7 @@ local task = require "silly.task"
 local time = require "silly.time"
 local logger = require "silly.logger"
 local grpc = require "silly.net.grpc"
+local code = require "silly.net.grpc.code"
 local v3proto = require "silly.store.etcd.v3.proto"
 local queue = require "silly.adt.queue"
 local channel = require "silly.sync.channel"
@@ -74,6 +75,14 @@ local sort_target_num <const> = {
 ---@alias silly.store.etcd.WatchFilterType 0|1
 local NOPUT<const> = pb.enum(".etcdserverpb.WatchCreateRequest.FilterType", "NOPUT")
 local NODELETE<const> = pb.enum(".etcdserverpb.WatchCreateRequest.FilterType", "NODELETE")
+
+local watch_retry_status <const> = {
+	[code.OK] = true,
+	-- A disconnect without gRPC trailers also reports UNKNOWN.
+	[code.UNKNOWN] = true,
+	[code.UNAVAILABLE] = true,
+	[code.INTERNAL] = true,
+}
 
 ---@param key string
 ---@return string
@@ -234,7 +243,17 @@ local function watch_recv_task(args)
 			return
 		end
 		if not res then
-			logger.warn("[etcd] watch stream read error:", stream.message)
+			local status = stream.status or code.UNKNOWN
+			if watch_retry_status[status] then
+				logger.warn("[etcd] watch stream read error:", stream.message)
+			else
+				-- A gRPC error ends the shared stream, so it affects every watch.
+				local err = stream.message
+				if not err or err == "" then
+					err = code[status] or "watch stream error"
+				end
+				watch_closeall(watchers, err)
+			end
 			c.watchstream = nil
 			-- watch_request_task may be blocked in write() or pop(), so we need both wakeups.
 			stream:close()
@@ -250,7 +269,9 @@ local function watch_recv_task(args)
 		end
 		if res.canceled then
 			local reason = res.cancel_reason
-			if not reason or reason == "" or reason == "nil" then
+			if res.compact_revision > 0 then
+				reason = "watch compacted at revision " .. res.compact_revision
+			elseif not reason or reason == "" or reason == "nil" then
 				-- protoc can set the default for this field to the string "nil".
 				reason = "watch canceled"
 			end
@@ -263,11 +284,19 @@ local function watch_recv_task(args)
 				goto continue
 			end
 			w.created = true
+			local req = w.createreq
+			if (req.start_revision or 0) == 0 then
+				-- Starting from zero again would skip changes made while offline.
+				req.start_revision = res.header.revision
+			end
 		else
 			local events = res.events
 			local n = #events
 			if n > 0 then
 				w.createreq.start_revision = events[n].kv.mod_revision + 1
+			elseif res.header.revision > 0 then
+				-- A progress reply covers all changes through this revision.
+				w.createreq.start_revision = res.header.revision + 1
 			end
 		end
 		w.outch:push(res)
@@ -278,6 +307,7 @@ end
 ---@param c silly.store.etcd.client
 ---@return silly.net.grpc.client.bstream?
 local function watch_connect(c)
+	-- A permanent stream error removes all watches. Only a new watch needs a new stream.
 	while not c.closed and next(c.watchers) do
 		local stream, err = c.watch_:Watch()
 		if stream then
@@ -354,7 +384,7 @@ local function watch_request_task(c)
 	c.watchco = nil
 end
 
----Read events or a progress notification.
+---Read events or a progress notification. A compaction error includes the revision.
 ---@param self silly.store.etcd.watcher
 ---@return silly.store.etcd.WatchResponse?, string? error
 function watcher:read()
@@ -623,7 +653,7 @@ function M.keepalive(self, id)
 	end
 end
 
----Wait for the server to confirm the watch.
+---Wait for the server to confirm the watch. A permanent gRPC error ends all watches on the stream.
 ---Watch a key or range. Use at most one of prefix, fromkey and range_end.
 --- @param options {
 ---     key:string,                        -- The key to watch (required)

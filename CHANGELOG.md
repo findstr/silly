@@ -46,7 +46,9 @@
 - etcd: honor descending order for all sort targets and keep the sort order when reusing a `get()` request.
 - etcd: `get()` and `watch()` now cover all keys with `key = ""` and `fromkey = true`. **`delete()` with these options now deletes all keys.**
 - etcd: `delete()` rejects a missing key and leaves the caller's range options unchanged.
+- etcd: report permanent gRPC errors to all watches on the stream and stop retrying.
 - etcd: close watch and lease keepalive streams that finish opening after the client closes.
+- etcd: resume a watch from its creation revision before the first event and use progress notifications to avoid reading compacted history.
 - HTTP/2: fix flow control, graceful shutdown and protocol handling.
 - Buffer: reject read lengths and buffered sizes above `2^31-1` bytes.
 - gRPC: preserve status and message from trailers-only responses.

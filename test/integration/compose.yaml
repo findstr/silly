@@ -38,6 +38,7 @@ services:
       - --data-dir=/tmp/etcd
       - --listen-client-urls=http://0.0.0.0:2379
       - --advertise-client-urls=http://127.0.0.1:2379
+      - --experimental-watch-progress-notify-interval=500ms
     ports: ["127.0.0.1::2379"]
     healthcheck:
       test: ["CMD", "/usr/local/bin/etcdctl", "endpoint", "health"]

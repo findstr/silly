@@ -611,6 +611,8 @@ Tear the client down: close the watch stream, stop the lease keep-alive coroutin
 
 The call waits for etcd to confirm the watch. Once it returns a watcher, you can write to the key right away. The client retries connection failures until the server replies or you close the client.
 
+All watches on a client share one gRPC stream. If etcd rejects a single watch, other watches continue. If a permanent error such as `PERMISSION_DENIED` ends the stream, the client stops retrying. Pending `watch()` calls return `nil, err`. For existing watches, `read()` returns queued messages before reporting the same error. Once you fix the problem, you can start new watches on the same client.
+
 - **Parameters**:
   - `req`: `table` - Request parameters
     - `key`: `string` (required) - Key to watch
@@ -627,6 +629,8 @@ The call waits for etcd to confirm the watch. Once it returns a watcher, you can
   - On failure, the call returns `nil, err`.
 - **Async**: Yes
 - **Cancellation** - `stream:cancel()` stops the watch locally and wakes a waiting reader, even while disconnected. `stream:read()` returns any queued events first, then returns `nil, "watch canceled"`. The client skips canceled watches when it reconnects.
+- **Reconnection** - Before the first event or progress notification, a watch resumes at its explicit start revision or, by default, at the revision in the creation reply. This can replay a change from that revision. After an event or progress notification, the watch resumes at the next revision.
+- **Compaction** - If etcd has removed the required history, `stream:read()` returns `nil, err` with the compaction revision. Read the current data with `client:get()` and start a new watch at `result.header.revision + 1`.
 - **Example**:
 
 ```lua validate

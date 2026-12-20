@@ -901,7 +901,8 @@ testaux.case("Test 21: Recover after a read and a watch at a compacted revision"
 	local stale = assert(c:watch {key = key, start_revision = first.header.revision})
 	res, err = read_watch(stale)
 	testaux.asserteq(res, nil, "Test 21.3: Do not return a partial watch history")
-	testaux.assertneq(err, nil, "Test 21.4: Report the canceled watch")
+	testaux.assertcontains(err, "compacted at revision " .. cutoff.header.revision,
+		"Test 21.4: Report the compaction revision")
 	local fresh = assert(c:watch {key = key, start_revision = last.header.revision})
 	local event = assert(read_watch(fresh)).events[1]
 	testaux.asserteq(event.kv.value, "current", "Test 21.5: Start a new watch on the same client")
@@ -934,12 +935,21 @@ testaux.case("Test 22: List a 64-bit lease ID and reject writes after revoke", f
 	c:close()
 end)
 
-testaux.case("Test 23: Resume a watch after losing the TCP connection", function()
-	local c = newclient()
-	local writer = newclient()
-	local key = "/test/watch-reconnect"
-	local first = assert(c:put {key = key, value = "first"})
-	local sock = assert(c.conn[1].channel.conn)
+-- etcd can return the missing events together or in separate replies.
+local function read_revisions(watcher, res, last)
+	local revisions = {}
+	while true do
+		for _, event in ipairs(res.events) do
+			revisions[#revisions + 1] = event.kv.mod_revision
+		end
+		if revisions[#revisions] >= last then
+			return revisions
+		end
+		res = assert(read_watch(watcher))
+	end
+end
+
+local function hold_disconnect(sock)
 	local disconnected, resume = channel.new(), channel.new()
 	local read = sock.read
 	-- Hold the read error until the other client has finished writing.
@@ -953,7 +963,16 @@ testaux.case("Test 23: Resume a watch after losing the TCP connection", function
 		end
 		return data, err
 	end
+	return disconnected, resume
+end
 
+testaux.case("Test 23: Resume a watch after losing the TCP connection", function()
+	local c = newclient()
+	local writer = newclient()
+	local key = "/test/watch-reconnect"
+	local first = assert(c:put {key = key, value = "first"})
+	local sock = assert(c.conn[1].channel.conn)
+	local disconnected, resume = hold_disconnect(sock)
 	local watcher = assert(c:watch {key = key, start_revision = first.header.revision})
 	local initial = assert(read_watch(watcher))
 	testaux.asserteq(initial.events[1].kv.value, "first", "Test 23.1: Read before disconnect")
@@ -965,18 +984,8 @@ testaux.case("Test 23: Resume a watch after losing the TCP connection", function
 	local restored = assert(writer:put {key = key, value = "restored"})
 	resume:push(true)
 
-	-- etcd may send the missed events together or in separate replies.
-	local revisions = {}
 	local res = assert(testaux.awaitresult(pending, "first event after reconnect"))
-	while true do
-		for _, event in ipairs(res.events) do
-			revisions[#revisions + 1] = event.kv.mod_revision
-		end
-		if revisions[#revisions] >= restored.header.revision then
-			break
-		end
-		res = assert(read_watch(watcher))
-	end
+	local revisions = read_revisions(watcher, res, restored.header.revision)
 	testaux.asserteq(revisions, {
 		updated.header.revision, removed.header.revision, restored.header.revision,
 	}, "Test 23.2: Read each missed revision once and in order")
@@ -988,6 +997,69 @@ testaux.case("Test 23: Resume a watch after losing the TCP connection", function
 		"Test 23.5: The same watcher keeps receiving new writes")
 	watcher:cancel()
 	assert(writer:delete {key = key})
+	writer:close()
+	c:close()
+end)
+
+testaux.case("Test 24: Resume at the creation revision before the first event", function()
+	local c = newclient()
+	local writer = newclient()
+	local key = "/test/watch-first-change"
+	local old = assert(c:put {key = key, value = "old"})
+	local sock = assert(c.conn[1].channel.conn)
+	local disconnected, resume = hold_disconnect(sock)
+	local default = assert(c:watch {key = key})
+	local zero = assert(c:watch {key = key, start_revision = 0})
+	local watchers = {default, zero}
+	assert(sock:close())
+	testaux.await(disconnected, "watch socket closed")
+	local missed = assert(writer:put {key = key, value = "offline"})
+	resume:push(true)
+	-- The start revision is inclusive, so the old value can appear again.
+	for _, watcher in ipairs(watchers) do
+		local res = assert(read_watch(watcher))
+		local revisions = read_revisions(watcher, res, missed.header.revision)
+		testaux.asserteq(revisions, {old.header.revision, missed.header.revision},
+			"Test 24.1: Replay the creation revision and the offline change")
+	end
+	local live = assert(writer:put {key = key, value = "live"})
+	for _, watcher in ipairs(watchers) do
+		local res = assert(read_watch(watcher))
+		testaux.asserteq(res.events[1].kv.mod_revision, live.header.revision,
+			"Test 24.2: Read new events after reconnect")
+		watcher:cancel()
+	end
+	assert(writer:delete {key = key})
+	writer:close()
+	c:close()
+end)
+
+testaux.case("Test 25: Resume after compaction up to the last watch progress notification", function()
+	local c = newclient()
+	local writer = newclient()
+	local key = "/test/watch-progress"
+	local first = assert(c:put {key = key .. "/other", value = "old"})
+	local latest = assert(c:put {key = key .. "/other", value = "new"})
+	local sock = assert(c.conn[1].channel.conn)
+	local disconnected, resume = hold_disconnect(sock)
+	local w = assert(c:watch {
+		key = key, start_revision = first.header.revision, progress_notify = true,
+	})
+	local progress = assert(read_watch(w))
+	testaux.asserteq(#progress.events, 0, "Test 25.1: Receive a progress notification")
+	testaux.asserteq(progress.header.revision, latest.header.revision,
+		"Test 25.2: Cover both writes to the other key")
+	assert(sock:close())
+	testaux.await(disconnected, "watch socket closed")
+	assert(writer:compact {revision = progress.header.revision, physical = true})
+	local missed = assert(writer:put {key = key, value = "offline"})
+	resume:push(true)
+	local res = assert(read_watch(w))
+	local revisions = read_revisions(w, res, missed.header.revision)
+	testaux.asserteq(revisions, {missed.header.revision},
+		"Test 25.3: Read the change made after compaction")
+	w:cancel()
+	assert(writer:delete {key = key, prefix = true})
 	writer:close()
 	c:close()
 end)
