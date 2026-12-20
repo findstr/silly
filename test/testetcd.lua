@@ -346,19 +346,9 @@ testaux.case("Test 6: Watch cancel edge cases", function()
 	local w = c:watch { key = "/cancel/test" }
 	wait_watch_created(1)
 	w:cancel()
-
-	-- After cancel, read should eventually return error
-	-- The cancel response should be received
-	local res, err
-	for i = 1, 10 do
-		res, err = w:read()
-		if err then
-			break
-		end
-		time.sleep(10)
-	end
+	local res, err = read_watch(w)
 	testaux.asserteq(res, nil, "Test 6.1: Read after cancel returns nil")
-	testaux.assertneq(err, nil, "Test 6.2: Read after cancel returns error")
+	testaux.asserteq(err, "watch canceled", "Test 6.2: Read after cancel returns error")
 
 	-- Test 6.3: Double cancel (idempotent)
 	local w2 = c:watch { key = "/cancel/test2" }
@@ -370,14 +360,13 @@ testaux.case("Test 6: Watch cancel edge cases", function()
 	-- Test 6.4: Cancel during active watch
 	local w3 = c:watch { key = "/cancel/test3" }
 	wait_watch_created(1)
-	task.fork(function()
-		time.sleep(100)
-		w3:cancel()
+	local pending = testaux.forkresult(function()
+		return w3:read()
 	end)
-
-	res, err = w3:read()
-	-- Should either get cancel response or error
-	testaux.success("Test 6.4: Cancel during active watch")
+	w3:cancel()
+	res, err = testaux.awaitresult(pending, "watch reader canceled")
+	testaux.asserteq(res, nil, "Test 6.4: Cancel during active watch")
+	testaux.asserteq(err, "watch canceled", "Test 6.4: Wake the blocked reader")
 
 	c:close()
 
@@ -775,7 +764,7 @@ testaux.case("Test 16: Watch stream reconnection", function()
 	-- Test 16.1: Create watcher and check initial start_revision
 	server:clear_watch_requests()
 	local watcher = c:watch { key = "/reconnect/test" }
-	wait_watch_created(1)
+	server:wait_watch_created(1)
 
 	local watch_reqs = server:get_watch_requests()
 	testaux.asserteq(#watch_reqs, 1, "Test 16.1: One watch request sent")
@@ -784,14 +773,9 @@ testaux.case("Test 16: Watch stream reconnection", function()
 	print(string.format("Test 16.2: Initial start_revision = %s", tostring(initial_start_rev)))
 
 	-- Test 16.2: Receive events and track revision
-	task.fork(function()
-		time.sleep(100)
-		c:put { key = "/reconnect/test", value = "v1" }
-		time.sleep(50)
-		c:put { key = "/reconnect/test", value = "v2" }
-		time.sleep(50)
-		c:put { key = "/reconnect/test", value = "v3" }
-	end)
+	assert(c:put { key = "/reconnect/test", value = "v1" })
+	assert(c:put { key = "/reconnect/test", value = "v2" })
+	assert(c:put { key = "/reconnect/test", value = "v3" })
 
 	local res1 = watcher:read()
 	testaux.assertneq(res1, nil, "Test 16.3: Receive first event")
@@ -802,26 +786,16 @@ testaux.case("Test 16: Watch stream reconnection", function()
 
 	local res3 = watcher:read()
 	testaux.asserteq(res3.events[1].kv.value, "v3", "Test 16.6: Third event value is v3")
-	local last_revision = res3.header.revision
 	local last_mod_revision = res3.events[1].kv.mod_revision
 
-	local wstream = c.watchstream
 	-- Test 16.3: Simulate stream disconnection by closing all streams
-	-- This will force client to reconnect
+	local watchco = assert(c.watchco)
 	server:clear_watch_requests()  -- Clear previous requests to track reconnect
 	server:close_all_streams()
-	while c.watchstream == wstream do
-		time.sleep(100)
-	end
-	-- Test 16.4: Check that client reconnected with correct start_revision
-	-- The watcher should automatically reconnect
-	-- Send a new event to trigger the reconnection to complete
-	task.fork(function()
-		time.sleep(100)
-		c:put { key = "/reconnect/test", value = "v4" }
-	end)
+	server:wait_watch_created(1)
+	assert(c:put { key = "/reconnect/test", value = "v4" })
 	-- Read the new event
-	local res4 = watcher:read()
+	local res4 = read_watch(watcher)
 	testaux.assertneq(res4, nil, "Test 16.8: Receive event after reconnection")
 	testaux.asserteq(res4.events[1].kv.value, "v4", "Test 16.9: Event after reconnect is v4")
 
@@ -829,23 +803,10 @@ testaux.case("Test 16: Watch stream reconnection", function()
 	watch_reqs = server:get_watch_requests()
 	testaux.assertgt(#watch_reqs, 0, "Test 16.10: Watch reconnect requests recorded")
 
-	-- Find the reconnect request (should be after the first one)
 	local reconnect_req = watch_reqs[#watch_reqs]
-	local reconnect_start_rev = reconnect_req.start_revision
-
-	print(string.format("Test 16.11: Reconnect start_revision = %s (last_revision = %d)",
-		tostring(reconnect_start_rev), last_revision))
-
-	-- The reconnect should use start_revision = last received revision + 1
-	-- This ensures no events are missed or duplicated
-	if reconnect_start_rev then
-		testaux.asserteq(reconnect_start_rev, last_revision + 1,
-			"Test 16.12: Reconnect uses correct start_revision (last_revision + 1)")
-	else
-		-- In fake server after reset, revision starts from 0, so start_revision might be nil/0
-		-- The important thing is that client tracks and uses revision
-		print("Test 16.12: start_revision is nil (acceptable for fresh server)")
-	end
+	testaux.asserteq(reconnect_req.start_revision, last_mod_revision + 1,
+		"Test 16.12: Resume after the last event")
+	testaux.asserteq(c.watchco, watchco, "Test 16.13: Keep the watch task across reconnects")
 
 	watcher:cancel()
 	c:close()
@@ -955,6 +916,106 @@ testaux.case("Test 18: Descending range order for each sort target", function()
 		testaux.asserteq(keys, expected, "Test 18: Sort by " .. target .. " in descending order")
 	end
 	c:close()
+end)
+
+testaux.case("Test 25: Skip pending requests after the watch stream closes", function()
+	reset_server()
+	local c = create_client()
+	local first = assert(c:watch {key = "/first"})
+	local second = assert(c:watch {key = "/second"})
+	assert(c:watch {key = "/keep"})
+	server:wait_watch_created(3)
+	server:clear_watch_requests()
+
+	local stream = assert(c.watchstream)
+	local write = stream.write
+	local writes = 0
+	function stream:write(req)
+		writes = writes + 1
+		return write(self, req)
+	end
+	-- Wake the reader first. The first cancel wakes the writer and the second stays queued.
+	stream:close()
+	first:cancel()
+	second:cancel()
+	local _, err = read_watch(first)
+	testaux.asserteq(err, "watch canceled", "Test 25.1: Finish the first cancel")
+	_, err = read_watch(second)
+	testaux.asserteq(err, "watch canceled", "Test 25.2: Finish the queued cancel")
+	server:wait_watch_created(1)
+	c:close()
+	testaux.asserteq(writes, 0, "Test 25.3: Skip writes to the old stream")
+	testaux.asserteq(server:get_watch_requests()[1].key, "/keep", "Test 25.4: Resume the active watch")
+end)
+
+testaux.case("Test 26: Cancel watches while disconnected", function()
+	reset_server()
+	local c = create_client()
+	local queued = assert(c:watch {key = "/queued"})
+	server:wait_watch_created(1)
+	assert(c:put {key = "/queued", value = "before cancel"})
+	local waiting = assert(c:watch {key = "/waiting"})
+	server:wait_watch_created(1)
+	local reader = testaux.forkresult(function()
+		return waiting:read()
+	end)
+
+	local offline, resume = channel.new(), channel.new()
+	local watch = c.watch_.Watch
+	function c.watch_:Watch()
+		self.Watch = watch
+		offline:push(true)
+		testaux.await(resume, "allow watch reconnect", 10000)
+		return watch(self)
+	end
+	server:clear_watch_requests()
+	server:close_all_streams()
+	testaux.await(offline, "watch stream disconnected")
+	waiting:cancel()
+	queued:cancel()
+	local res, err = testaux.awaitresult(reader, "cancel the offline reader")
+	testaux.asserteq(res, nil, "Test 26.1: Wake the reader before reconnect")
+	testaux.asserteq(err, "watch canceled", "Test 26.2: Report local cancellation")
+	res = assert(read_watch(queued))
+	testaux.asserteq(res.events[1].kv.value, "before cancel", "Test 26.3: Keep queued events")
+	res, err = read_watch(queued)
+	testaux.asserteq(err, "watch canceled", "Test 26.4: Report cancellation after the last event")
+
+	local done = testaux.forkresult(function()
+		return c:watch {key = "/new"}
+	end)
+	resume:push(true)
+	assert(testaux.awaitresult(done, "create a watch after reconnect"))
+	server:wait_watch_created(1)
+	c:close()
+	testaux.asserteq(#server:get_watch_requests(), 1, "Test 26.5: Do not restore canceled watches")
+end)
+
+testaux.case("Test 28: Release watch and keepalive tasks on exit", function()
+	reset_server()
+	local c = create_client()
+	local lease = assert(c:grant {TTL = 60})
+	assert(c:watch {key = "/close"})
+	server:wait_watch_created(1)
+	-- Close while the watch task is waiting and the keepalive task is still queued.
+	c:keepalive(lease.ID)
+	local watchco, keepaliveco = assert(c.watchco), assert(c.keepaliveco)
+	local watchdone, leasedone = channel.new(), channel.new()
+	task.hook(nil, function(co)
+		if co == watchco then
+			watchdone:push(true)
+		elseif co == keepaliveco then
+			leasedone:push(true)
+		end
+	end)
+	c:close()
+	testaux.await(watchdone, "watch task exit")
+	testaux.await(leasedone, "keepalive task exit")
+	task.hook()
+	testaux.asserteq(c.watchco, nil, "Test 28.1: Release the watch task")
+	testaux.asserteq(c.keepaliveco, nil, "Test 28.2: Release the keepalive task")
+	c:keepalive(lease.ID + 1)
+	testaux.asserteq(c.keepaliveco, nil, "Test 28.3: Do not restart keepalive after close")
 end)
 
 testaux.case("Test 31: Reuse the same sorted range request", function()

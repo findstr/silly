@@ -520,7 +520,7 @@ testaux.case("Test 10: Client close and cleanup", function()
 	-- Test 10.6: Watcher read should fail after close
 	local res, err = read_watch(w1)
 	testaux.asserteq(res, nil, "Test 10.6: Watcher read fails after close")
-	testaux.assertneq(err, nil, "Test 10.7: Watcher returns error")
+	testaux.asserteq(err, "client closed", "Test 10.7: Watcher reports the client close")
 
 	testaux.success("Test 10: Client close and cleanup passed")
 end)
@@ -585,7 +585,7 @@ testaux.case("Test 12: Watch cancel edge cases", function()
 
 	local res, err = read_watch(w)
 	testaux.asserteq(res, nil, "Test 12.2: Read after cancel returns nil")
-	testaux.assertneq(err, nil, "Test 12.3: Read after cancel returns error")
+	testaux.asserteq(err, "watch canceled", "Test 12.3: Read after cancel returns error")
 
 	-- Test 12.4: Double cancel (idempotent)
 	local w2 = c:watch { key = "/test/cancel/key2" }
@@ -599,7 +599,7 @@ testaux.case("Test 12: Watch cancel edge cases", function()
 	w3:cancel()
 	local result, err = testaux.awaitresult(done, "watch reader canceled")
 	testaux.asserteq(result, nil, "Test 12.5: Cancel wakes the reader")
-	testaux.assertneq(err, nil, "Test 12.6: Reader reports cancellation")
+	testaux.asserteq(err, "watch canceled", "Test 12.6: Reader reports cancellation")
 
 	c:close()
 

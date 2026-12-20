@@ -13,6 +13,7 @@
 
 ### Changed
 - Use `filter_put` and `filter_delete` to skip PUT and DELETE events in etcd watches. `client:watch()` ignores the old `NOPUT`, `NODELETE` and `filters` options.
+- In the etcd client, `watcher:cancel()` takes effect locally even while disconnected. `read()` returns queued events before reporting `"watch canceled"`.
 - etcd: `get()`, `watch()` and `delete()` raise an error if you use more than one of `prefix = true`, `fromkey = true` and `range_end`.
 - Replace MySQL `pool:begin()` with `db:acquire()` followed by `conn:begin()`.
 - MySQL caches up to 128 prepared statements per connection by default. Set `max_stmts` to change the limit or use `0` to disable caching.
@@ -44,7 +45,7 @@
 - etcd: honor descending order for all sort targets and keep the sort order when reusing a `get()` request.
 - etcd: `get()` and `watch()` now cover all keys with `key = ""` and `fromkey = true`. **`delete()` with these options now deletes all keys.**
 - etcd: `delete()` rejects a missing key and leaves the caller's range options unchanged.
-- etcd: close lease keepalive streams that finish opening after the client closes.
+- etcd: close watch and lease keepalive streams that finish opening after the client closes.
 - HTTP/2: fix flow control, graceful shutdown and protocol handling.
 - Buffer: reject read lengths and buffered sizes above `2^31-1` bytes.
 - gRPC: preserve status and message from trailers-only responses.
