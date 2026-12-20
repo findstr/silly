@@ -109,12 +109,9 @@ local function opt_options(_, sort_target, options)
 	if not sort_target then
 		return
 	end
-	local sort_order
-	if sort_target == "KEY" then
-		sort_order = options.sort_order
-		if sort_order == "ASCEND" then
-			sort_order = "NONE"
-		end
+	local sort_order = options.sort_order
+	if sort_target == "KEY" and sort_order == "ASCEND" then
+		sort_order = "NONE"
 	end
 	options.sort_order = sort_order_num[sort_order]
 	options.sort_target = sort_target_num[sort_target]
@@ -390,9 +387,11 @@ function M.put(self, req)
 	return res, err
 end
 
----@param req {
+---Read a key or range without changing the caller's options.
+---@param options {
 ---	key:string,	--The key to get (required)
 ---	prefix:boolean|nil,	--If true, returns all keys with the prefix
+---	fromkey:boolean|nil,	--If true, returns all keys at or after this key
 ---	limit:number|nil,	--Limits the number of keys to return
 ---	revision:number|nil,	--The point-in-time of the key-value store to use for the range.
 ---	sort_order:'NONE'|'ASCEND'|'DESCEND'|nil, --The order for returned sorted results.
@@ -412,8 +411,12 @@ end
 ---	count:number,                -- The number of keys
 --- }|nil
 --- @return string|nil
-function M.get(self, req)
+function M.get(self, options)
 	local res, err
+	local req = {}
+	for k, v in pairs(options) do
+		req[k] = v
+	end
 	apply_options(req)
 	for i = 1, self.retry do
 		res, err = self.kv:Range(req)

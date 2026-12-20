@@ -916,6 +916,54 @@ testaux.case("Test 17: Lease keepalive stream reconnection", function()
 	testaux.success("Test 17: Lease keepalive stream reconnection passed")
 end)
 
+testaux.case("Test 18: Descending range order for each sort target", function()
+	reset_server()
+	local c = create_client()
+
+	-- Give each sort target a different order.
+	local values = {a = "3", b = "2", c = "1"}
+	for _, key in ipairs({"c", "a", "b", "a", "a", "c"}) do
+		assert(c:put {key = key, value = values[key]})
+	end
+	local orders = {
+		KEY = {"c", "b", "a"},
+		VALUE = {"a", "b", "c"},
+		VERSION = {"a", "c", "b"},
+		CREATE = {"b", "a", "c"},
+		MOD = {"c", "a", "b"},
+	}
+	for target, expected in pairs(orders) do
+		local res = assert(c:get {
+			key = "", prefix = true,
+			sort_target = target, sort_order = "DESCEND",
+		})
+		local keys = {}
+		for i, kv in ipairs(res.kvs) do
+			keys[i] = kv.key
+		end
+		testaux.asserteq(keys, expected, "Test 18: Sort by " .. target .. " in descending order")
+	end
+	c:close()
+end)
+
+testaux.case("Test 31: Reuse the same sorted range request", function()
+	reset_server()
+	local c = create_client()
+	assert(c:put {key = "/sort/a", value = "1"})
+	assert(c:put {key = "/sort/b", value = "2"})
+	local req = {
+		key = "/sort/", prefix = true, sort_target = "VALUE", sort_order = "DESCEND", limit = 1,
+	}
+	local first = assert(c:get(req))
+	local second = assert(c:get(req))
+	c:close()
+	testaux.asserteq(first.kvs[1].key, "/sort/b", "Test 31.1: Read the largest value first")
+	testaux.asserteq(second.kvs[1].key, "/sort/b", "Test 31.2: Keep the sort order on reuse")
+	testaux.asserteq(req, {
+		key = "/sort/", prefix = true, sort_target = "VALUE", sort_order = "DESCEND", limit = 1,
+	}, "Test 31.3: Keep the caller's range options unchanged")
+end)
+
 server:stop()
 
 print("")

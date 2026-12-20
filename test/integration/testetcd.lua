@@ -465,6 +465,28 @@ testaux.case("Test 9: Sorting operations", function()
 	testaux.asserteq(res.kvs[1].key, "/test/sort/c", "Test 9.7: First key is 'c'")
 	testaux.asserteq(res.kvs[3].key, "/test/sort/a", "Test 9.8: Last key is 'a'")
 
+	-- Each key now has a different version. The last write also changes the largest value.
+	assert(c:put {key = "/test/sort/c", value = "5"})
+	assert(c:put {key = "/test/sort/c", value = "6"})
+	assert(c:put {key = "/test/sort/a", value = "7"})
+	local first = {VALUE = "a", VERSION = "c", CREATE = "b", MOD = "a"}
+	for target, key in pairs(first) do
+		local req = {
+			key = "/test/sort/",
+			prefix = true,
+			sort_target = target,
+			sort_order = "DESCEND",
+			limit = 1,
+		}
+		local page = assert(c:get(req))
+		testaux.asserteq(#page.kvs, 1, "Test 9.9: One result per page")
+		testaux.asserteq(page.kvs[1].key, "/test/sort/" .. key,
+			"Test 9.10: Sort by " .. target .. " before applying the limit")
+		local again = assert(c:get(req))
+		testaux.asserteq(again.kvs[1].key, page.kvs[1].key,
+			"Test 9.11: Keep the sort order when reusing the " .. target .. " query")
+	end
+
 	-- Cleanup
 	c:delete { key = "/test/sort/", prefix = true }
 	c:close()

@@ -147,7 +147,7 @@ end)
 
 ### client:get(req)
 
-Gets key-value pairs from etcd. Supports single key query, prefix query, range query, and other modes.
+Gets key-value pairs by key, prefix or range. You can reuse the same request table because `get()` leaves `req` unchanged.
 
 - **Parameters**:
   - `req`: `table` - Request parameters

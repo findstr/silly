@@ -39,6 +39,7 @@
 - TLS: prevent crashes after certificate reload and preserve the active configuration when reload fails.
 - Redis: honor close during connection setup and release pending requests on write or malformed reply failures.
 - MySQL: fix parameter encoding, packet and result set decoding, authentication and connection pool cleanup.
+- etcd: honor descending order for all sort targets and keep the sort order when reusing a `get()` request.
 - HTTP/2: fix flow control, graceful shutdown and protocol handling.
 - Buffer: reject read lengths and buffered sizes above `2^31-1` bytes.
 - gRPC: preserve status and message from trailers-only responses.
