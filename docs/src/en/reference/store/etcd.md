@@ -598,14 +598,14 @@ Watches for change events on keys in etcd. Receives notifications when keys are 
   - `req`: `table` - Request parameters
     - `key`: `string` (required) - Key to watch
     - `prefix`: `boolean|nil` (optional) - If `true`, watches all keys with this prefix
-    - `revision`: `number|nil` (optional) - Start watching from specified revision (can be used to replay historical events)
+    - `start_revision`: `integer|nil` (optional) - Include events from this revision onward. Omit it or set it to `0` to watch new changes.
+    - `prev_kv`: `boolean|nil` (optional) - Include the previous value when available.
     - `progress_notify`: `boolean|nil` (optional) - If `true`, periodically sends progress notifications
-    - `filters`: `table|nil` (optional) - List of event filters
-    - `NOPUT`: `boolean|nil` (optional) - If `true`, filters PUT events
-    - `NODELETE`: `boolean|nil` (optional) - If `true`, filters DELETE events
+    - `filter_put` - `boolean|nil` (optional). If `true`, the server skips PUT events.
+    - `filter_delete` - `boolean|nil` (optional). If `true`, the server skips DELETE events.
 - **Returns**:
-  - Success: `silly.net.grpc.stream` - gRPC stream object for reading events
-  - Failure: `nil, string` - nil and error message
+  - Success: `silly.store.etcd.watcher` - Use `stream:read()` to read events and `stream:cancel()` to stop watching.
+  - On failure, the call returns `nil, err`.
 - **Async**: Yes
 - **Note**: Need to call `stream:read()` to read events, `stream:close()` to close watch
 - **Example**:
@@ -1463,7 +1463,7 @@ task.fork(function()
     local stream = client:watch {
         key = "/temp/",
         prefix = true,
-        NOPUT = true,  -- Filter PUT events
+        filter_put = true,
     }
 
     if stream then
@@ -1479,7 +1479,7 @@ task.fork(function()
             end
         end
 
-        stream:close()
+        stream:cancel()
     end
 end)
 ```
