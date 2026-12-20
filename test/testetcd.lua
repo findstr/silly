@@ -8,6 +8,7 @@ local etcd = require "silly.store.etcd"
 local fake_etcd_server = require "test.fake_etcd_server"
 local testaux = require "test.testaux"
 
+local pcall = silly.pcall
 local FAKE_PORT = 23790
 
 -- Start server once and reuse it for all tests
@@ -992,6 +993,97 @@ testaux.case("Test 32: Close a keepalive stream that arrives after client shutdo
 	testaux.asserteq(stream.h2stream.closed, true, "Test 32.1: Release the late stream")
 	testaux.asserteq(c.keepstream, nil, "Test 32.2: Do not install the stream")
 	testaux.asserteq(c.keepaliveco, nil, "Test 32.3: Release the keepalive task")
+end)
+
+testaux.case("Test 34: Read and delete all keys with an empty start key", function()
+	reset_server()
+	local c = create_client()
+	assert(c:put {key = "\0", value = "first"})
+	assert(c:put {key = "a", value = "second"})
+	assert(c:put {key = "b", value = "third"})
+	assert(c:put {key = "c", value = "last"})
+	local all = assert(c:get {key = "", fromkey = true})
+	local tail = assert(c:delete {key = "b", fromkey = true})
+	local rest = assert(c:delete {key = "", fromkey = true})
+	c:close()
+	testaux.asserteq(all.count, 4, "Test 34.1: Read all keys, including the NUL key")
+	testaux.asserteq(tail.deleted, 2, "Test 34.2: Delete b and c from a nonempty start key")
+	testaux.asserteq(rest.deleted, 2, "Test 34.3: Delete all remaining keys")
+end)
+
+testaux.case("Test 35: Reject conflicting range options before sending a request", function()
+	reset_server()
+	local c = create_client()
+	local calls = 0
+	local function count_request()
+		calls = calls + 1
+		return {}
+	end
+	c.kv.Range = count_request
+	c.kv.DeleteRange = count_request
+	local next_id = c.watchidx
+	local cases = {
+		{key = "a", prefix = true, fromkey = true},
+		{key = "a", prefix = true, range_end = "ab"},
+		{key = "", fromkey = true, range_end = "b"},
+		{key = "a", prefix = true, range_end = ""},
+		{key = "a", fromkey = true, range_end = "\0"},
+		{key = "a", prefix = true, fromkey = true, range_end = "ab"},
+	}
+	for i, opts in ipairs(cases) do
+		for _, op in ipairs({"get", "watch", "delete"}) do
+			local ok, err = pcall(c[op], c, opts)
+			local label = "Test 35." .. i .. ": " .. op .. "() rejects conflicting options"
+			testaux.asserteq(ok, false, label)
+			testaux.assertcontains(err, "prefix, fromkey and range_end", label)
+		end
+	end
+	c:close()
+	testaux.asserteq(calls, 0, "Test 35.7: Send no range or delete request")
+	testaux.asserteq(c.watchidx, next_id, "Test 35.8: Allocate no watch ID")
+end)
+
+testaux.case("Test 36: Read and delete an explicit range with both flags disabled", function()
+	reset_server()
+	local c = create_client()
+	for _, key in ipairs({"a", "aa", "ab", "b"}) do
+		assert(c:put {key = key, value = "v"})
+	end
+	local opts = {key = "a", prefix = false, fromkey = false, range_end = "ab"}
+	local found = assert(c:get(opts))
+	local removed = assert(c:delete(opts))
+	testaux.asserteq({found.count, removed.deleted}, {2, 2}, "Test 36.1: Read and delete a and aa")
+	testaux.asserteq(assert(c:get {key = "ab"}).count, 1, "Test 36.2: Keep the exclusive upper bound")
+	testaux.asserteq(assert(c:get {key = "b"}).count, 1, "Test 36.3: Keep the next prefix")
+	testaux.asserteq(opts, {key = "a", prefix = false, fromkey = false, range_end = "ab"},
+		"Test 36.4: Leave the caller's options unchanged")
+	c:close()
+end)
+
+testaux.case("Test 37: Reusing delete options must not reuse an old range", function()
+	reset_server()
+	local c = create_client()
+	local opts = {key = "a", fromkey = true}
+	assert(c:delete(opts))
+	assert(c:put {key = "a", value = "first"})
+	assert(c:put {key = "b", value = "next"})
+	opts.fromkey = false
+	local removed = assert(c:delete(opts))
+	testaux.asserteq(removed.deleted, 1, "Test 37.1: Delete a single key after disabling fromkey")
+	testaux.asserteq(assert(c:get {key = "b"}).count, 1, "Test 37.2: Keep the next key")
+	c:close()
+end)
+
+testaux.case("Test 38: A missing key must not delete every key", function()
+	reset_server()
+	local c = create_client()
+	assert(c:put {key = "keep", value = "v"})
+	testaux.assert_error(function()
+		c:delete {prefix = true}
+	end, "Test 38.1: Reject a missing delete key")
+	local kept = assert(c:get {key = "keep"})
+	c:close()
+	testaux.asserteq(kept.count, 1, "Test 38.2: Leave the key intact")
 end)
 
 server:stop()

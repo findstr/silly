@@ -43,8 +43,10 @@ local watcher_mt = { __index = watcher }
 ---@field watch_ silly.net.grpc.client.service
 local M = {}
 
+local type = type
 local pairs = pairs
 local assert = assert
+local error = error
 local sub = string.sub
 local char = string.char
 local sleep = time.sleep
@@ -71,68 +73,40 @@ local NOPUT<const> = pb.enum(".etcdserverpb.WatchCreateRequest.FilterType", "NOP
 local NODELETE<const> = pb.enum(".etcdserverpb.WatchCreateRequest.FilterType", "NODELETE")
 
 ---@param key string
----@param options table
-local function opt_prefix(key, _, options)
-	options.prefix = nil
-	if not key or #key == 0 then
-		options.key = no_prefix_end
-		options.range_end = no_prefix_end
-		return
-	end
+---@return string
+local function prefix_end(key)
 	for i = #key, 1, -1 do
 		local n = key:byte(i)
 		if n < 0xff then
-			options.range_end = sub(key, 1, i - 1) .. char(n + 1)
-			return
+			return sub(key, 1, i - 1) .. char(n + 1)
 		end
 	end
-	-- next prefix does not exist (e.g., 0xffff);
-	-- default to WithFromKey policy
-	options.range_end = no_prefix_end
+	return no_prefix_end
 end
 
----@param key string
 ---@param options table
-local function opt_fromkey(key, opt, options)
-	if #key == 0 then
-		options.key = no_prefix_end
-		return
+---@return table
+local function range_request(options)
+	-- A computed range_end must not affect the next use of the caller's table.
+	local req = {}
+	for k, v in pairs(options) do
+		req[k] = v
 	end
-	options.range_end = no_prefix_end
-end
-
----@param sort_target string
----@param options table
-local function opt_options(_, sort_target, options)
-	if not sort_target then
-		return
-	end
-	local sort_order = options.sort_order
-	if sort_target == "KEY" and sort_order == "ASCEND" then
-		sort_order = "NONE"
-	end
-	options.sort_order = sort_order_num[sort_order]
-	options.sort_target = sort_target_num[sort_target]
-end
-
-local option_fn = {
-	prefix = opt_prefix,
-	fromkey = opt_fromkey,
-	sort_target = opt_options,
-}
-
----@param options table
-local function apply_options(options)
-	if not options then
-		return
-	end
-	local key = options.key
-	for k, fn in pairs(option_fn) do
-		local v = options[k]
-		if v then
-			fn(key, v, options)
+	local prefix, fromkey = req.prefix, req.fromkey
+	if prefix or fromkey then
+		if req.range_end ~= nil or (prefix and fromkey) then
+			error("use at most one of prefix, fromkey and range_end", 3)
 		end
+		local key = req.key
+		req.range_end = prefix and prefix_end(key) or no_prefix_end
+		if key == "" then
+			-- etcd matches all keys when both key and range_end are "\0".
+			req.key = no_prefix_end
+		end
+		req.prefix = nil
+		req.fromkey = nil
 	end
+	return req
 end
 
 ---@param c silly.store.etcd.client
@@ -386,7 +360,6 @@ end
 --- @return string|nil
 function M.put(self, req)
 	local res, err
-	apply_options(req)
 	for i = 1, self.retry do
 		res, err = self.kv:Put(req)
 		if res then
@@ -397,11 +370,12 @@ function M.put(self, req)
 	return res, err
 end
 
----Read a key or range without changing the caller's options.
+---Read a key or range. Use at most one of prefix, fromkey and range_end.
 ---@param options {
 ---	key:string,	--The key to get (required)
 ---	prefix:boolean|nil,	--If true, returns all keys with the prefix
----	fromkey:boolean|nil,	--If true, returns all keys at or after this key
+---	fromkey:boolean|nil,	--If true, read from this key onward.
+---	range_end:string|nil,	--Exclusive upper bound. "\0" means no upper bound.
 ---	limit:number|nil,	--Limits the number of keys to return
 ---	revision:number|nil,	--The point-in-time of the key-value store to use for the range.
 ---	sort_order:'NONE'|'ASCEND'|'DESCEND'|nil, --The order for returned sorted results.
@@ -423,11 +397,16 @@ end
 --- @return string|nil
 function M.get(self, options)
 	local res, err
-	local req = {}
-	for k, v in pairs(options) do
-		req[k] = v
+	local req = range_request(options)
+	local target = req.sort_target
+	if target then
+		local order = req.sort_order
+		if target == "KEY" and order == "ASCEND" then
+			order = "NONE"
+		end
+		req.sort_order = sort_order_num[order]
+		req.sort_target = sort_target_num[target]
 	end
-	apply_options(req)
 	for i = 1, self.retry do
 		res, err = self.kv:Range(req)
 		if res then
@@ -438,20 +417,27 @@ function M.get(self, options)
 	return res, err
 end
 
----@param req {
+---Delete a key or range. A missing key or conflicting range options raise an error.
+---Use at most one of prefix, fromkey and range_end.
+---@param options {
 ---     key:string,           -- The key to delete (required)
 --- 	prefix:boolean|nil,   -- If true, deletes all keys with the prefix
+---	fromkey:boolean|nil,  -- If true, deletes from key onward. An empty key deletes all keys.
+---	range_end:string|nil, -- Exclusive upper bound. "\0" means no upper bound.
 ---	prev_kv:boolean|nil,  -- If true, returns the previous key-value pair
 ---}
 ---@return {
 ---	header:silly.store.etcd.ResponseHeader, -- The response header
----     deleted:boolean,            -- Indicates whether the key was deleted
+---     deleted:integer,            -- Number of keys deleted
 ---     prev_kvs:silly.store.etcd.KeyValue[], -- If `prev_kv` was set, the previous key-value pairs will be returned.
 ---}|nil
 ---@return string|nil
-function M.delete(self, req)
+function M.delete(self, options)
+	if type(options.key) ~= "string" then
+		error("delete requires a string key", 2)
+	end
 	local res, err
-	apply_options(req)
+	local req = range_request(options)
 	for i = 1, self.retry do
 		res, err = self.kv:DeleteRange(req)
 		if res then
@@ -472,7 +458,6 @@ end
 --- @return string|nil
 function M.compact(self, req)
 	local res, err
-	apply_options(req)
 	for i = 1, self.retry do
 		res, err = self.kv:Compact(req)
 		if res then
@@ -566,12 +551,13 @@ function M.keepalive(self, id)
 	end
 end
 
+---Watch a key or range. Use at most one of prefix, fromkey and range_end.
 --- @param options {
 ---     key:string,                        -- The key to watch (required)
 ---     start_revision:integer|nil,        -- First revision to include. Zero or nil watches new changes.
 ---     prefix:boolean|nil,                -- If true, watches a prefix of keys (optional)
----     range_end:string|nil,              -- The range end for prefix-based watch (optional)
----     fromkey:boolean|nil,               -- Watch all keys at or after this key.
+---     range_end:string|nil,              -- Exclusive upper bound. "\0" means no upper bound.
+---     fromkey:boolean|nil,               -- Watch from this key onward.
 ---     filter_put:boolean|nil,            -- Skip put events.
 ---     filter_delete:boolean|nil,         -- Skip delete events.
 ---     prev_kv:boolean|nil,               -- Include the previous value.
@@ -580,10 +566,7 @@ end
 --- @return silly.store.etcd.watcher?, string? error
 function M.watch(self, options)
 	-- Each watch updates its own start revision when the stream reconnects.
-	local req = {}
-	for k, v in pairs(options) do
-		req[k] = v
-	end
+	local req = range_request(options)
 	local filters
 	if req.filter_put then
 		filters = {NOPUT}
@@ -595,7 +578,6 @@ function M.watch(self, options)
 	req.filter_put = nil
 	req.filter_delete = nil
 	req.filters = filters
-	apply_options(req)
 	local id = self.watchidx
 	self.watchidx = self.watchidx + 1
 	local watchreqc = self.watchreqc

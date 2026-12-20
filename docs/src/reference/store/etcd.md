@@ -31,6 +31,16 @@ etcd v3 API 基于 gRPC，提供以下核心功能：
 - **事务（Transaction）**: 原子性执行多个操作
 
 
+### 键范围
+
+`get()`、`watch()` 和 `delete()` 默认只匹配一个键。
+要指定范围，`prefix = true`、`fromkey = true` 和 `range_end` 只能选一个。
+混用时，客户端会在发送请求前抛出异常。`prefix` 或 `fromkey` 为 `false` 时视为未启用。
+
+etcd 按字节比较键，范围不包含上界 `range_end`。
+`range_end = "\0"` 表示不设上界，显式传入 `range_end = ""` 则只匹配起始键。
+启用 `prefix` 或 `fromkey` 时，`key = ""` 会匹配所有键。
+
 ### 租约保活
 
 客户端自动管理租约保活（keepalive）：
@@ -153,7 +163,8 @@ end)
   - `req`: `table` - 请求参数
     - `key`: `string` (必需) - 要获取的键
     - `prefix`: `boolean|nil` (可选) - 如果为 `true`，获取所有以此为前缀的键
-    - `fromkey`: `boolean|nil` (可选) - 如果为 `true`，获取从此键开始的所有键
+    - `fromkey`: `boolean|nil` (可选) - 如果为 `true`，从 `key` 开始读取，包含该键。
+    - `range_end`: `string|nil` (可选) - 不包含在结果中的上界，详见[键范围](#键范围)。
     - `limit`: `number|nil` (可选) - 限制返回的键数量
     - `revision`: `number|nil` (可选) - 指定历史版本号，查询该版本时的键值
     - `sort_order`: `"NONE"|"ASCEND"|"DESCEND"|nil` (可选) - 排序顺序
@@ -234,17 +245,22 @@ end)
 
 ### client:delete(req)
 
-删除 etcd 中的键值对。支持单键删除和前缀删除。
+删除单个键或[指定范围](#键范围)内的键。可以重复使用同一张参数表。
+如果缺少 `key`，客户端会在发送请求前抛出异常。
+
+**传入 `key = ""` 并启用 `prefix` 或 `fromkey` 时，`delete()` 会删除 etcd 中的所有键。**
 
 - **参数**:
   - `req`: `table` - 请求参数
     - `key`: `string` (必需) - 要删除的键
     - `prefix`: `boolean|nil` (可选) - 如果为 `true`，删除所有以此为前缀的键
+    - `fromkey`: `boolean|nil` (可选) - 如果为 `true`，从 `key` 开始删除，包含该键。
+    - `range_end`: `string|nil` (可选) - 删除范围的上界，不删除该键。
     - `prev_kv`: `boolean|nil` (可选) - 如果为 `true`，返回被删除的键值对
 - **返回值**:
   - 成功: `table` - 响应对象
     - `header`: `etcd.ResponseHeader` - 响应头
-    - `deleted`: `boolean` - 是否删除了键
+    - `deleted`: `integer` - 删除的键数量
     - `prev_kvs`: `mvccpb.KeyValue[]` - 如果设置了 `prev_kv`，返回被删除的键值对数组
   - 失败: `nil, string` - nil 和错误信息
 - **异步**: 是
@@ -588,6 +604,8 @@ end)
   - `req`: `table` - 请求参数
     - `key`: `string` (必需) - 要监视的键
     - `prefix`: `boolean|nil` (可选) - 如果为 `true`，监视所有以此为前缀的键
+    - `fromkey`: `boolean|nil` (可选) - 如果为 `true`，从 `key` 开始监视，包含该键。
+    - `range_end`: `string|nil` (可选) - 监视范围的上界，不监视该键。详见[键范围](#键范围)。
     - `start_revision`: `integer|nil`（可选）- 从指定版本开始监视，包含该版本。省略或传 `0` 时，监视新的变化。
     - `prev_kv`: `boolean|nil`（可选）- 如果旧值仍可用，在事件中返回旧值。
     - `progress_notify`: `boolean|nil` (可选) - 如果为 `true`，定期发送进度通知

@@ -31,6 +31,17 @@ The etcd v3 API is based on gRPC and provides the following core features:
 - **Transaction**: Atomically executes multiple operations
 
 
+### Key ranges
+
+By default, `get()`, `watch()` and `delete()` select a single key.
+To select a range, use one of `prefix = true`, `fromkey = true` or `range_end`.
+If you combine them, the client raises an error before sending the request.
+Setting `prefix` or `fromkey` to `false` leaves that option disabled.
+
+etcd compares keys by byte. The upper bound `range_end` is exclusive.
+`range_end = "\0"` means no upper bound. An explicit `range_end = ""` selects only the start key.
+With `prefix = true` or `fromkey = true`, `key = ""` selects all keys.
+
 ### Lease Keep-Alive
 
 The client automatically manages lease keep-alive:
@@ -153,7 +164,8 @@ Gets key-value pairs by key, prefix or range. You can reuse the same request tab
   - `req`: `table` - Request parameters
     - `key`: `string` (required) - Key to get
     - `prefix`: `boolean|nil` (optional) - If `true`, gets all keys with this prefix
-    - `fromkey`: `boolean|nil` (optional) - If `true`, gets all keys starting from this key
+    - `fromkey`: `boolean|nil` (optional) - If `true`, reads from `key` onward.
+    - `range_end`: `string|nil` (optional) - Exclusive upper bound. See [Key ranges](#key-ranges).
     - `limit`: `number|nil` (optional) - Limits the number of keys returned
     - `revision`: `number|nil` (optional) - Specifies historical revision number to query keys at that revision
     - `sort_order`: `"NONE"|"ASCEND"|"DESCEND"|nil` (optional) - Sort order
@@ -234,17 +246,22 @@ end)
 
 ### client:delete(req)
 
-Deletes key-value pairs from etcd. Supports single key deletion and prefix deletion.
+Deletes a key or a [range of keys](#key-ranges). You can reuse the request table.
+Omitting `key` raises an error before the client sends the request.
+
+**With `key = ""` and either `prefix = true` or `fromkey = true`, `delete()` removes all keys in etcd.**
 
 - **Parameters**:
   - `req`: `table` - Request parameters
     - `key`: `string` (required) - Key to delete
     - `prefix`: `boolean|nil` (optional) - If `true`, deletes all keys with this prefix
+    - `fromkey`: `boolean|nil` (optional) - If `true`, deletes from `key` onward.
+    - `range_end`: `string|nil` (optional) - Exclusive upper bound.
     - `prev_kv`: `boolean|nil` (optional) - If `true`, returns the deleted key-value pairs
 - **Returns**:
   - Success: `table` - Response object
     - `header`: `etcd.ResponseHeader` - Response header
-    - `deleted`: `boolean` - Whether keys were deleted
+    - `deleted`: `integer` - Number of keys deleted
     - `prev_kvs`: `mvccpb.KeyValue[]` - If `prev_kv` was set, returns array of deleted key-value pairs
   - Failure: `nil, string` - nil and error message
 - **Async**: Yes
@@ -598,6 +615,8 @@ Watches for change events on keys in etcd. Receives notifications when keys are 
   - `req`: `table` - Request parameters
     - `key`: `string` (required) - Key to watch
     - `prefix`: `boolean|nil` (optional) - If `true`, watches all keys with this prefix
+    - `fromkey`: `boolean|nil` (optional) - If `true`, watches from `key` onward.
+    - `range_end`: `string|nil` (optional) - Exclusive upper bound. See [Key ranges](#key-ranges).
     - `start_revision`: `integer|nil` (optional) - Include events from this revision onward. Omit it or set it to `0` to watch new changes.
     - `prev_kv`: `boolean|nil` (optional) - Include the previous value when available.
     - `progress_notify`: `boolean|nil` (optional) - If `true`, periodically sends progress notifications
