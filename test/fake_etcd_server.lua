@@ -17,7 +17,7 @@ local setmetatable = setmetatable
 ---@field revision integer
 ---@field leases table<integer, {ID:integer, TTL:integer, deadline:integer, keys:table<string,boolean>}>
 ---@field lease_id_counter integer
----@field watchers table<integer, {key:string, range_end:string?, start_revision:integer, stream:any}>
+---@field watchers table<integer, {id:integer, key:string, range_end:string?, start_revision:integer, stream:any}>
 ---@field watcher_id_counter integer
 ---@field watch_requests table -- Hook to capture watch create requests
 ---@field keepalive_requests table -- Hook to capture lease keepalive requests
@@ -642,6 +642,7 @@ end
 ---Clear watch requests history
 function M:clear_watch_requests()
 	self.storage.watch_requests = {}
+	self.storage.watch_created_ch:clear()
 end
 
 ---Wait for N watch create requests to be received

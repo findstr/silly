@@ -615,7 +615,7 @@ end)
   - 成功: `silly.store.etcd.watcher` - 调用 `stream:read()` 读取事件，调用 `stream:cancel()` 取消监视。
   - 失败时返回 `nil, err`。
 - **异步**: 是
-- **注意**: 需要调用 `stream:read()` 读取事件，`stream:close()` 关闭监视
+- **取消监视** - `stream:cancel()` 在本地立即生效，断线时也能唤醒等待读取的协程。`stream:read()` 会先返回已排队的事件，随后返回 `nil, "watch canceled"`。重连时不会恢复已取消的监视。
 - **示例**:
 
 ```lua validate
@@ -1261,7 +1261,7 @@ end)
 监视返回的 stream 对象需要正确管理生命周期：
 
 ```lua validate
-local silly = require "silly"
+local time = require "silly.time"
 local etcd = require "silly.store.etcd"
 local task = require "silly.task"
 
@@ -1292,15 +1292,14 @@ task.fork(function()
             -- 处理事件...
         end
 
-        -- 重要：关闭流释放资源
-        stream:close()
+        client:close()
     end)
 
     -- 主协程可以继续执行其他任务
-    silly.sleep(10000)
+    time.sleep(10000)
 
-    -- 如果需要停止监视，关闭流
-    stream:close()
+    -- 取消监视，唤醒等待读取的协程。
+    stream:cancel()
 end)
 ```
 

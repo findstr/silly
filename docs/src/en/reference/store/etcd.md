@@ -626,7 +626,7 @@ Watches for change events on keys in etcd. Receives notifications when keys are 
   - Success: `silly.store.etcd.watcher` - Use `stream:read()` to read events and `stream:cancel()` to stop watching.
   - On failure, the call returns `nil, err`.
 - **Async**: Yes
-- **Note**: Need to call `stream:read()` to read events, `stream:close()` to close watch
+- **Cancellation** - `stream:cancel()` stops the watch locally and wakes a waiting reader, even while disconnected. `stream:read()` returns any queued events first, then returns `nil, "watch canceled"`. The client skips canceled watches when it reconnects.
 - **Example**:
 
 ```lua validate
@@ -1272,7 +1272,7 @@ end)
 Watch stream objects need to be properly managed:
 
 ```lua validate
-local silly = require "silly"
+local time = require "silly.time"
 local etcd = require "silly.store.etcd"
 local task = require "silly.task"
 
@@ -1303,15 +1303,14 @@ task.fork(function()
             -- Process events...
         end
 
-        -- Important: Close stream to release resources
-        stream:close()
+        client:close()
     end)
 
     -- Main coroutine can continue executing other tasks
-    silly.sleep(10000)
+    time.sleep(10000)
 
-    -- If need to stop watching, close stream
-    stream:close()
+    -- Cancel the watch to wake the reader.
+    stream:cancel()
 end)
 ```
 

@@ -16,8 +16,8 @@ local RETRY_CONN_WAIT<const> = 500
 
 ---@class silly.store.etcd.watcher
 ---@field watchid integer
----@field canceling boolean
----@field watchreqc silly.sync.channel<silly.store.etcd.watcher>
+---@field client silly.store.etcd.client?
+---@field err string?
 ---@field createreq silly.store.etcd.WatchCreateRequest
 ---@field outch silly.sync.channel<silly.store.etcd.WatchResponse>
 local watcher = {}
@@ -35,7 +35,7 @@ local watcher_mt = { __index = watcher }
 ---@field keepstream silly.net.grpc.client.bstream?
 ---@field watchidx integer
 ---@field watchers table<integer, silly.store.etcd.watcher>
----@field watchreqc silly.sync.channel<silly.store.etcd.WatchRequest>
+---@field watchreqc silly.sync.channel<silly.store.etcd.WatchRequest|true>
 ---@field watchco thread?
 ---@field watchstream silly.net.grpc.client.bstream?
 ---@field kv silly.net.grpc.client.service
@@ -45,6 +45,7 @@ local M = {}
 
 local type = type
 local pairs = pairs
+local next = next
 local assert = assert
 local error = error
 local sub = string.sub
@@ -190,7 +191,29 @@ local function lease_recv_task(c)
 	c.keepaliveco = nil
 end
 
-local EOS<const> = {}
+---@param w silly.store.etcd.watcher
+---@param err string
+---@return silly.store.etcd.client?
+local function watch_close(w, err)
+	local c = w.client
+	if not c then
+		return nil
+	end
+	c.watchers[w.watchid] = nil
+	w.client = nil
+	w.err = err
+	w.outch:close()
+	return c
+end
+
+---@param watchers table<integer, silly.store.etcd.watcher>
+---@param err string
+local function watch_closeall(watchers, err)
+	for _, w in pairs(watchers) do
+		watch_close(w, err)
+	end
+end
+
 ---@param args {c:silly.store.etcd.client, stream:silly.net.grpc.client.bstream}
 local function watch_recv_task(args)
 	local c = args.c
@@ -198,20 +221,26 @@ local function watch_recv_task(args)
 	local watchers = c.watchers
 	while true do
 		local res = stream:read()
+		-- While read() waits, the client may close or watch_request_task may reconnect.
+		-- Don't deliver stale events or let an old read error clear the new stream.
+		if stream ~= c.watchstream then
+			return
+		end
 		if not res then
 			logger.warn("[etcd] watch stream read error:", stream.message)
-			break
+			c.watchstream = nil
+			-- watch_request_task may be blocked in write() or pop(), so we need both wakeups.
+			stream:close()
+			c.watchreqc:push(true)
+			return
 		end
-		local nstream = c.watchstream
-		if stream ~= nstream then
-			break
-		end
-		local watchid = res.watch_id
-		local w = watchers[watchid]
 		---@cast res silly.store.etcd.WatchResponse
+		local w = watchers[res.watch_id]
+		if not w then
+			goto continue
+		end
 		if res.canceled then
-			watchers[watchid] = nil
-			w.outch:close("watch canceled")
+			watch_close(w, "watch canceled")
 		elseif not res.created then
 			local events = res.events
 			local n = #events
@@ -220,88 +249,106 @@ local function watch_recv_task(args)
 			end
 			w.outch:push(res)
 		end
+		::continue::
 	end
-	c.watchreqc:push(EOS)
+end
+
+---@param c silly.store.etcd.client
+---@return silly.net.grpc.client.bstream?
+local function watch_connect(c)
+	while not c.closed and next(c.watchers) do
+		local stream, err = c.watch_:Watch()
+		if stream then
+			---@cast stream silly.net.grpc.client.bstream
+			return stream
+		end
+		if c.closed then
+			return nil
+		end
+		logger.warn("[etcd] watch stream error:", err)
+		sleep(RETRY_CONN_WAIT)
+	end
 end
 
 ---@param c silly.store.etcd.client
 local function watch_request_task(c)
-	local stream, err
 	local watchers = c.watchers
 	local watchreqc = c.watchreqc
 	while true do
-		local reqw = watchreqc:pop()
-		if not reqw then --watchreqc closed
-			break
-		end
-		---@cast reqw silly.store.etcd.WatchRequest
-		::reconnect::
-		if c.closed then
-			break
-		end
+		-- Cancels and wakeups belong to the old stream. If we add requests we cannot
+		-- rebuild, save them before clearing the queue.
+		-- During watch_connect(), c.watchstream is nil, so watch() and cancel()
+		-- update watchers without queuing requests. Once we set c.watchstream, we
+		-- rebuild the queue without yielding, so each active watch gets one CREATE.
+		watchreqc:clear()
+		local stream = watch_connect(c)
 		if not stream then
-			stream, err = c.watch_:Watch()
-			if not stream then
-				logger.warn("[etcd] watch stream error:", err)
-				time.sleep(RETRY_CONN_WAIT)
-				goto reconnect
-			end
-			c.watchstream = stream
-			task.fork(watch_recv_task, {c = c, stream = stream})
-			watchreqc:clear()
-			local tosend = {}
-			for k, w in pairs(watchers) do
-				if w.canceling then
-					w.outch:close("watch canceled")
-					watchers[k] = nil
-				else
-					tosend[#tosend + 1] = {
-						create_request = w.createreq,
-					}
-				end
-			end
-			for i = 1, #tosend do
-				local ok, err = stream:write(tosend[i])
-				if not ok then
-					logger.warn("[etcd] watch stream write error:", err)
-					stream:close()
-					stream = nil
-					goto reconnect
-				end
-			end
-		elseif reqw ~= EOS then
-			local ok, err = stream:write(reqw)
-			if not ok then
-				logger.warn("[etcd] watch stream write error:", err)
-				stream:close()
-				stream = nil
-				goto reconnect
-			end
-		else
+			break
+		end
+		-- client:close() cannot close a stream that Watch() has not returned yet.
+		if c.closed then
 			stream:close()
-			stream = nil
-			goto reconnect
+			break
+		end
+		c.watchstream = stream
+		task.fork(watch_recv_task, {c = c, stream = stream})
+
+		-- Send requests after the loop. Calling stream:write() inside the loop can
+		-- yield and let another coroutine change the watchers table.
+		for _, w in pairs(watchers) do
+			watchreqc:push({create_request = w.createreq})
+		end
+
+		while true do
+			local req = watchreqc:pop()
+			-- The reader may have closed the stream after this request woke us.
+			if not req or stream ~= c.watchstream then
+				break
+			end
+			---@cast req silly.store.etcd.WatchRequest
+			local create = req.create_request
+			if create then
+				local id = create.watch_id
+				if not watchers[id] then
+					-- Canceled while another request was waiting for the send window.
+					goto continue
+				end
+			end
+			local ok, err = stream:write(req)
+			if not ok then
+				if c.watchstream == stream then
+					c.watchstream = nil
+					stream:close()
+					logger.warn("[etcd] watch stream write error:", err)
+				end
+				break
+			end
+			::continue::
 		end
 	end
+	c.watchco = nil
 end
 
+---Read events or a progress notification.
 ---@param self silly.store.etcd.watcher
 ---@return silly.store.etcd.WatchResponse?, string? error
 function watcher:read()
-	return self.outch:pop()
+	-- Deliver queued events before reporting why the watch ended.
+	local res, err = self.outch:pop()
+	if res then
+		return res, nil
+	end
+	return nil, self.err or err
 end
 
+---Stop locally, even while disconnected. read() still returns queued events.
 ---@param self silly.store.etcd.watcher
 function watcher:cancel()
-	if self.canceling then
-		return
+	local c = watch_close(self, "watch canceled")
+	if c and c.watchstream then
+		-- During reconnect, etcd ignores CANCEL if we skipped this watch's CREATE.
+		c.watchreqc:push {cancel_request = {watch_id = self.watchid}}
 	end
-	self.canceling = true
-	self.watchreqc:push {
-		cancel_request = {
-			watch_id = self.watchid,
-		},
-	}
 end
 
 local mt = { __index = M }
@@ -565,6 +612,9 @@ end
 --- }
 --- @return silly.store.etcd.watcher?, string? error
 function M.watch(self, options)
+	if self.closed then
+		return nil, "client closed"
+	end
 	-- Each watch updates its own start revision when the stream reconnects.
 	local req = range_request(options)
 	local filters
@@ -580,22 +630,22 @@ function M.watch(self, options)
 	req.filters = filters
 	local id = self.watchidx
 	self.watchidx = self.watchidx + 1
-	local watchreqc = self.watchreqc
 	---@cast req silly.store.etcd.WatchCreateRequest
 	req.watch_id = id
-	local outch = channel.new()
 	---@type silly.store.etcd.watcher
 	local w = {
 		watchid = id,
-		outch = outch,
+		client = self,
+		outch = channel.new(),
 		createreq = req,
-		watchreqc = watchreqc,
-		canceling = false,
 	}
 	setmetatable(w, watcher_mt)
-	watchreqc:push({ create_request = req })
 	self.watchers[id] = w
-	if not self.watchco then
+	-- We only need to push if the stream is already open. When watch_request_task
+	-- opens a stream, it rebuilds watchreqc from self.watchers, including this watch.
+	if self.watchstream then
+		self.watchreqc:push({create_request = req})
+	elseif not self.watchco then
 		self.watchco = task.fork(watch_request_task, self)
 	end
 	return w, nil
@@ -609,6 +659,7 @@ function M.close(self)
 	self.closed = true
 	local watchstream = self.watchstream
 	if watchstream then
+		self.watchstream = nil
 		watchstream:close()
 	end
 	local keepstream = self.keepstream
@@ -617,10 +668,8 @@ function M.close(self)
 		keepstream:close()
 	end
 	self.conn:close()
-	self.watchreqc:close("client closed")
-	for _, w in pairs(self.watchers) do
-		w.outch:close("client closed")
-	end
+	self.watchreqc:close()
+	watch_closeall(self.watchers, "client closed")
 end
 
 return M
