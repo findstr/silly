@@ -13,6 +13,7 @@
 
 ### Changed
 - Use `filter_put` and `filter_delete` to skip PUT and DELETE events in etcd watches. `client:watch()` ignores the old `NOPUT`, `NODELETE` and `filters` options.
+- etcd: `get()`, `watch()` and `delete()` raise an error if you use more than one of `prefix = true`, `fromkey = true` and `range_end`.
 - Replace MySQL `pool:begin()` with `db:acquire()` followed by `conn:begin()`.
 - MySQL caches up to 128 prepared statements per connection by default. Set `max_stmts` to change the limit or use `0` to disable caching.
 - MySQL pool options `max_idle_time` and `max_lifetime` now use milliseconds, matching `connect_timeout`. Multiply existing values by 1000 to keep the same durations.
@@ -41,6 +42,8 @@
 - Redis: honor close during connection setup and release pending requests on write or malformed reply failures.
 - MySQL: fix parameter encoding, packet and result set decoding, authentication and connection pool cleanup.
 - etcd: honor descending order for all sort targets and keep the sort order when reusing a `get()` request.
+- etcd: `get()` and `watch()` now cover all keys with `key = ""` and `fromkey = true`. **`delete()` with these options now deletes all keys.**
+- etcd: `delete()` rejects a missing key and leaves the caller's range options unchanged.
 - etcd: close lease keepalive streams that finish opening after the client closes.
 - HTTP/2: fix flow control, graceful shutdown and protocol handling.
 - Buffer: reject read lengths and buffered sizes above `2^31-1` bytes.

@@ -994,3 +994,32 @@ testaux.case("Test 23: Resume a watch after losing the TCP connection", function
 	writer:close()
 	c:close()
 end)
+
+testaux.case("Test 26: Watch all keys with an empty start key", function()
+	local c = newclient()
+	local key = "/test/fromkey"
+	local put = assert(c:put {key = key, value = "value"})
+	local w = assert(c:watch {key = "", fromkey = true, start_revision = put.header.revision})
+	local res = assert(read_watch(w))
+	w:cancel()
+	assert(c:delete {key = key})
+	c:close()
+	testaux.asserteq(res.events[1].kv.key, key, "Test 26.1: Receive a write to a nonempty key")
+end)
+
+testaux.case("Test 27: Watch an explicit range with both flags disabled", function()
+	local c = newclient()
+	local prefix = "/test/watch-bounds/"
+	local first = assert(c:put {key = prefix .. "ab", value = "at the upper bound"})
+	assert(c:put {key = prefix .. "b", value = "outside the prefix"})
+	assert(c:put {key = prefix .. "aa", value = "inside"})
+	local w = assert(c:watch {
+		key = prefix .. "a", prefix = false, fromkey = false,
+		range_end = prefix .. "ab", start_revision = first.header.revision,
+	})
+	local res = assert(read_watch(w))
+	w:cancel()
+	assert(c:delete {key = prefix, prefix = true})
+	c:close()
+	testaux.asserteq(res.events[1].kv.key, prefix .. "aa", "Test 27.1: Skip both earlier writes")
+end)
